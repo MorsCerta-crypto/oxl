@@ -1,0 +1,47 @@
+[build-system]
+requires = ["maturin>=1.13,<2.0", "fastws-cli>=0.0.42"]
+build-backend = "fastws.build_backend"
+
+[project]
+name = "oxl"
+dynamic = ["version"]
+description = "Minimal, preservation-first Excel (.xlsx) library in Rust with thin Python bindings"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "Apache-2.0"
+authors = [{ name = "Konrad", email = "62557233+MorsCerta-crypto@users.noreply.github.com" }]
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+]
+dependencies = []
+
+[project.optional-dependencies]
+test = ["fastws-cli>=0.0.42", "pytest"]
+dev = ["fastship>=0.1.24", "fastaistyle", "fastfmt", "maturin>=1.13,<2.0", "oxl[test]"]
+
+[project.urls]
+Homepage = "https://github.com/MorsCerta-crypto/oxl"
+Documentation = "https://MorsCerta-crypto.github.io/oxl/"
+Repository = "https://github.com/MorsCerta-crypto/oxl"
+Issues = "https://github.com/MorsCerta-crypto/oxl/issues"
+
+[project.entry-points.fastship]
+oxl = "oxl._modidx:d"
+
+[tool.maturin]
+manifest-path = "py/Cargo.toml"
+python-source = "python"
+module-name = "oxl._native"
+
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "py/Cargo.toml" }]
+
+[tool.fastship]
+branch = "main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.chkstyle]
+skip_paths = ["python/oxl/_modidx.py"]

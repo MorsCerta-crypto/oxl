@@ -1,0 +1,56 @@
+[workspace]
+members = ["py"]
+default-members = [".", "py"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[package]
+name = "oxl"
+version.workspace = true
+edition.workspace = true
+license = "Apache-2.0"
+description = "Minimal, preservation-first Excel (.xlsx) library in Rust with thin Python bindings"
+repository = "https://github.com/MorsCerta-crypto/oxl"
+documentation = "https://MorsCerta-crypto.github.io/oxl/"
+readme = "README.md"
+include = ["src/**", "tests/native.rs", "schema/metadata.json", "build.rs", "LICENSE", "README.md"]
+
+[lib]
+name = "oxl"
+test = false
+doctest = false
+
+[dependencies]
+quick-xml = "0.37"
+thiserror = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[build-dependencies]
+serde_json = "1"
+
+[profile.test]
+inherits = "release"
+
+[profile.release]
+lto = false
+codegen-units = 16
+
+[profile.release.package.oxl]
+incremental = true
+
+[profile.release.package.oxl-py]
+incremental = true
+
+[profile.dist]
+inherits = "release"
+lto = "thin"
+incremental = false
+strip = true
+
+[profile.dist.package.oxl]
+incremental = false
+
+[profile.dist.package.oxl-py]
+incremental = false

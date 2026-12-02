@@ -1,0 +1,17 @@
+[package]
+name = "oxl-py"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+test = false
+doctest = false
+
+[dependencies]
+oxl = { path = ".." }
+pyo3 = { version = "0.24", features = ["extension-module", "abi3-py310"] }
+
+[build-dependencies]
+pyo3-build-config = "0.24"

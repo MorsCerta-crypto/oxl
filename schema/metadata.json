@@ -1,0 +1,45 @@
+{
+  "sdk_revision": "431ab05cf160248cc3885a4a766026d4f8243792",
+  "source_file": "data/schemas/schemas_openxmlformats_org_spreadsheetml_2006_main.json",
+  "namespace": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+  "child_orders": {
+    "workbook": [
+      "fileVersion", "fileSharing", "workbookPr", "workbookProtection", "bookViews",
+      "sheets", "functionGroups", "externalReferences", "definedNames", "calcPr",
+      "oleSize", "customWorkbookViews", "pivotCaches", "smartTagPr", "smartTagTypes",
+      "webPublishing", "fileRecoveryPr", "webPublishObjects", "extLst"
+    ],
+    "worksheet": [
+      "sheetPr", "dimension", "sheetViews", "sheetFormatPr", "cols", "sheetData",
+      "sheetCalcPr", "sheetProtection", "protectedRanges", "scenarios", "autoFilter",
+      "sortState", "dataConsolidate", "customSheetViews", "mergeCells", "phoneticPr",
+      "conditionalFormatting", "dataValidations", "hyperlinks", "printOptions",
+      "pageMargins", "pageSetup", "headerFooter", "rowBreaks", "colBreaks",
+      "customProperties", "cellWatches", "ignoredErrors", "smartTags", "drawing",
+      "drawingHF", "picture", "oleObjects", "controls", "webPublishItems",
+      "tableParts", "extLst"
+    ],
+    "sheetData": ["row"],
+    "row": ["c", "extLst"],
+    "c": ["f", "v", "is", "extLst"],
+    "si": ["t", "r", "rPh", "phoneticPr"],
+    "sst": ["si", "extLst"],
+    "table": ["autoFilter", "sortState", "tableColumns", "tableStyleInfo", "extLst"],
+    "tableColumns": ["tableColumn"],
+    "tableColumn": ["calculatedColumnFormula", "totalsRowFormula", "xmlColumnPr", "extLst"],
+    "styleSheet": [
+      "numFmts", "fonts", "fills", "borders", "cellStyleXfs", "cellXfs",
+      "cellStyles", "dxfs", "tableStyles", "colors", "extLst"
+    ],
+    "xf": ["alignment", "protection", "extLst"],
+    "autoFilter": ["filterColumn", "sortState", "extLst"]
+  },
+  "required_attrs": {
+    "sheet": ["name", "sheetId"],
+    "table": ["id", "displayName", "ref"],
+    "tableColumn": ["id", "name"],
+    "dimension": ["ref"],
+    "numFmt": ["numFmtId", "formatCode"],
+    "definedName": ["name"]
+  }
+}
