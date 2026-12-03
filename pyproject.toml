@@ -39,6 +39,7 @@ cache-keys = [{ file = "pyproject.toml" }, { file = "Cargo.toml" }, { file = "py
 
 [tool.fastship]
 branch = "main"
+release = "tag"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
