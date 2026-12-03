@@ -227,6 +227,21 @@ impl Package {
         Ok(true)
     }
 
+    /// Remove a single relationship by `Id` from `source_part`.
+    pub fn remove_relationship_by_id(&mut self, source_part: &str, rel_id: &str) -> Result<bool> {
+        let rels_part = rels_path_for(source_part);
+        if !self.has_part(&rels_part) { return Ok(false); }
+        let has_match = self.relationships(source_part)?.iter().any(|r| r.id == rel_id);
+        if !has_match { return Ok(false); }
+        let tree = self.xml_mut(&rels_part)?;
+        if let Some(root) = tree.root() {
+            let matches: Vec<_> = tree.find_children_local(root, "Relationship").into_iter()
+                .filter(|&cid| tree.element(cid).and_then(|e| e.attr("Id")).is_some_and(|id| id == rel_id)).collect();
+            for cid in matches { tree.remove_node(cid); }
+        }
+        Ok(true)
+    }
+
     /// Serialize the package to `.xlsx` bytes.
     ///
     /// - If untouched since opening, returns the exact original bytes.

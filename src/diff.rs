@@ -44,3 +44,114 @@ impl ChangeLog {
 pub struct ValidationReport { pub errors: Vec<String>, pub checked_parts: Vec<String>, pub unchecked_notes: Vec<String> }
 
 impl ValidationReport { pub fn is_valid(&self) -> bool { self.errors.is_empty() } }
+
+use crate::coord::CellRef;
+use crate::error::Result;
+use crate::workbook::{CellValue, Workbook};
+use std::collections::BTreeMap;
+
+/// Cell-level difference between two workbooks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompareCellDiff {
+    pub sheet: String,
+    pub cell_ref: String,
+    pub kind: String, // "added" | "removed" | "value" | "formula" | "formula+value"
+    pub old_value: Option<String>,
+    pub new_value: Option<String>,
+    pub old_formula: Option<String>,
+    pub new_formula: Option<String>,
+}
+
+/// Table-level difference between two workbooks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompareTableDiff {
+    pub table: String,
+    pub sheet: String,
+    pub kind: String, // "added" | "removed" | "resized"
+    pub old_ref: Option<String>,
+    pub new_ref: Option<String>,
+}
+
+/// Complete semantic diff between two `.xlsx` workbooks.
+#[derive(Debug, Clone, Default)]
+pub struct CompareReport {
+    pub added_sheets: Vec<String>,
+    pub removed_sheets: Vec<String>,
+    pub cells: Vec<CompareCellDiff>,
+    pub tables: Vec<CompareTableDiff>,
+    pub summary: String,
+}
+
+/// Compare two workbooks semantically across sheets, occupied cells (values and formulas), and tables.
+pub fn compare(before: &Workbook, after: &Workbook) -> Result<CompareReport> {
+    let b_sheets = before.sheet_names();
+    let a_sheets = after.sheet_names();
+    let b_set: BTreeSet<&str> = b_sheets.iter().map(String::as_str).collect();
+    let a_set: BTreeSet<&str> = a_sheets.iter().map(String::as_str).collect();
+
+    let added_sheets: Vec<String> = a_sheets.iter().filter(|s| !b_set.contains(s.as_str())).cloned().collect();
+    let removed_sheets: Vec<String> = b_sheets.iter().filter(|s| !a_set.contains(s.as_str())).cloned().collect();
+    let mut cells = Vec::new();
+
+    for sheet in &a_sheets {
+        if b_set.contains(sheet.as_str()) {
+            let mut coords: BTreeSet<CellRef> = before.occupied_cells(sheet)?.into_iter().collect();
+            coords.extend(after.occupied_cells(sheet)?);
+            for coord in coords {
+                let old = before.get_cell_by_ref(sheet, coord)?;
+                let new = after.get_cell_by_ref(sheet, coord)?;
+                let old_val = old.value.as_display_string();
+                let new_val = new.value.as_display_string();
+                if old.formula == new.formula && old_val == new_val { continue; }
+                let old_empty = old.value == CellValue::Empty && old.formula.is_none();
+                let new_empty = new.value == CellValue::Empty && new.formula.is_none();
+                let kind = if old_empty { "added" }
+                    else if new_empty { "removed" }
+                    else if old.formula != new.formula && old_val != new_val { "formula+value" }
+                    else if old.formula != new.formula { "formula" }
+                    else { "value" };
+                cells.push(CompareCellDiff {
+                    sheet: sheet.clone(), cell_ref: coord.to_a1(), kind: kind.into(),
+                    old_value: old_val, new_value: new_val, old_formula: old.formula, new_formula: new.formula,
+                });
+            }
+        } else {
+            for coord in after.occupied_cells(sheet)? {
+                let new = after.get_cell_by_ref(sheet, coord)?;
+                let new_val = new.value.as_display_string();
+                if new_val.is_none() && new.formula.is_none() { continue; }
+                cells.push(CompareCellDiff {
+                    sheet: sheet.clone(), cell_ref: coord.to_a1(), kind: "added".into(),
+                    old_value: None, new_value: new_val, old_formula: None, new_formula: new.formula,
+                });
+            }
+        }
+    }
+
+    let b_tables: BTreeMap<String, (String, String)> = before.tables()?.into_iter().map(|t| (t.name, (t.sheet_name, t.range.to_a1()))).collect();
+    let a_tables: BTreeMap<String, (String, String)> = after.tables()?.into_iter().map(|t| (t.name, (t.sheet_name, t.range.to_a1()))).collect();
+    let mut tables = Vec::new();
+    for (name, (sheet, new_ref)) in &a_tables {
+        match b_tables.get(name) {
+            None => tables.push(CompareTableDiff { table: name.clone(), sheet: sheet.clone(), kind: "added".into(), old_ref: None, new_ref: Some(new_ref.clone()) }),
+            Some((_, old_ref)) if old_ref != new_ref => tables.push(CompareTableDiff {
+                table: name.clone(), sheet: sheet.clone(), kind: "resized".into(), old_ref: Some(old_ref.clone()), new_ref: Some(new_ref.clone()),
+            }),
+            _ => {}
+        }
+    }
+    for (name, (sheet, old_ref)) in &b_tables {
+        if !a_tables.contains_key(name) {
+            tables.push(CompareTableDiff { table: name.clone(), sheet: sheet.clone(), kind: "removed".into(), old_ref: Some(old_ref.clone()), new_ref: None });
+        }
+    }
+
+    let mut parts = Vec::new();
+    if !added_sheets.is_empty() { parts.push(format!("+{} sheet(s)", added_sheets.len())); }
+    if !removed_sheets.is_empty() { parts.push(format!("-{} sheet(s)", removed_sheets.len())); }
+    if !cells.is_empty() { parts.push(format!("{} cell(s) changed", cells.len())); }
+    if !tables.is_empty() { parts.push(format!("{} table(s) changed", tables.len())); }
+    let summary = if parts.is_empty() { "No differences".into() } else { parts.join(", ") };
+
+    Ok(CompareReport { added_sheets, removed_sheets, cells, tables, summary })
+}

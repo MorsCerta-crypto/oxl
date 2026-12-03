@@ -349,6 +349,123 @@ impl Workbook {
         g.write_cell_formula(sheet_name, coord, formula, None)
     }
 
+    /// Return all occupied cell coordinates in `sheet_name` sorted by row then column.
+    pub fn occupied_cells(&self, sheet_name: &str) -> Result<Vec<CellRef>> {
+        let mut g = self.inner.lock().unwrap();
+        let part = g.sheet_part(sheet_name)?.to_string();
+        g.ensure_sheet_index(&part)?;
+        let mut coords: Vec<CellRef> = g.sheet_indices[&part].cells.keys().copied().collect();
+        coords.sort();
+        Ok(coords)
+    }
+
+    /// Clear values and formulas in a cell (`B2`) or range (`A2:D10`) while preserving cell styles.
+    pub fn clear_range(&self, sheet_name: &str, ref_a1: &str) -> Result<usize> {
+        let range = if ref_a1.contains(':') { RangeRef::parse(ref_a1)? } else {
+            let c = CellRef::parse(ref_a1)?;
+            RangeRef { start: c, end: c }
+        };
+        let mut g = self.inner.lock().unwrap();
+        let part = g.sheet_part(sheet_name)?.to_string();
+        g.ensure_sheet_index(&part)?;
+        let mut targets: Vec<CellRef> = g.sheet_indices[&part].cells.keys().copied()
+            .filter(|c| c.row >= range.start.row && c.row <= range.end.row && c.col >= range.start.col && c.col <= range.end.col).collect();
+        targets.sort();
+        let mut cleared = 0usize;
+        for coord in targets {
+            let cur = g.read_cell(sheet_name, coord)?;
+            if cur.value != CellValue::Empty || cur.formula.is_some() {
+                g.write_cell_value(sheet_name, coord, CellValue::Empty, None)?;
+                cleared += 1;
+            }
+        }
+        Ok(cleared)
+    }
+
+    /// Add a new blank worksheet named `name` at the end of the workbook.
+    pub fn add_sheet(&self, name: &str) -> Result<()> {
+        validate_sheet_name(name)?;
+        let mut g = self.inner.lock().unwrap();
+        if g.sheets.iter().any(|s| s.name.eq_ignore_ascii_case(name)) {
+            return Err(OxlError::DuplicateKey(format!("sheet '{name}' already exists")));
+        }
+        let next_sheet_id = g.sheets.iter().filter_map(|s| s.sheet_id.parse::<u32>().ok()).max().unwrap_or(0) + 1;
+        let mut n = next_sheet_id;
+        let part_path = loop {
+            let candidate = format!("xl/worksheets/sheet{n}.xml");
+            if !g.package.has_part(&candidate) { break candidate; }
+            n += 1;
+        };
+        let target = part_path.strip_prefix("xl/").unwrap_or(&part_path).to_string();
+        let sheet_xml = format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="{}"><sheetData/></worksheet>"#, schema::NS_SPREADSHEETML);
+        g.package.set_xml_part(&part_path, XmlTree::parse(sheet_xml.as_bytes())?);
+        g.package.ensure_content_type_override(&part_path, schema::CT_WORKSHEET)?;
+        let wb_part = g.workbook_part.clone();
+        let rel_id = g.package.ensure_relationship(&wb_part, schema::REL_WORKSHEET, &target)?;
+        {
+            let tree = g.package.xml_mut(&wb_part)?;
+            let root = tree.root().ok_or_else(|| OxlError::Package("workbook.xml missing root".into()))?;
+            let sheets_node = tree.find_child_local(root, "sheets").ok_or_else(|| OxlError::Package("workbook.xml missing <sheets>".into()))?;
+            let el = tree.create_element("sheet", vec![
+                ("name".into(), name.to_string()), ("sheetId".into(), next_sheet_id.to_string()), ("r:id".into(), rel_id.clone()),
+            ])?;
+            tree.append_child(sheets_node, el);
+        }
+        g.sheets.push(SheetMeta { name: name.to_string(), sheet_id: next_sheet_id.to_string(), rel_id, part_path });
+        Ok(())
+    }
+
+    /// Remove worksheet `name` from the workbook (cannot remove the last remaining sheet).
+    pub fn remove_sheet(&self, name: &str) -> Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        let idx = g.sheets.iter().position(|s| s.name == name).ok_or_else(|| OxlError::NotFound(format!("sheet '{name}' not found")))?;
+        if g.sheets.len() <= 1 { return Err(OxlError::Package("cannot remove the last remaining worksheet".into())); }
+        let meta = g.sheets.remove(idx);
+        let wb_part = g.workbook_part.clone();
+        {
+            let tree = g.package.xml_mut(&wb_part)?;
+            if let Some(root) = tree.root() {
+                if let Some(sheets_node) = tree.find_child_local(root, "sheets") {
+                    let matches: Vec<_> = tree.find_children_local(sheets_node, "sheet").into_iter()
+                        .filter(|&sid| tree.element(sid).and_then(|e| e.attr("name")).is_some_and(|n| n == name)).collect();
+                    for sid in matches { tree.remove_node(sid); }
+                }
+            }
+        }
+        g.package.remove_relationship_by_id(&wb_part, &meta.rel_id)?;
+        g.package.remove_part(&meta.part_path);
+        g.package.remove_content_type_override(&meta.part_path)?;
+        g.sheet_indices.remove(&meta.part_path);
+        Ok(())
+    }
+
+    /// Rename worksheet `old_name` to `new_name`.
+    pub fn rename_sheet(&self, old_name: &str, new_name: &str) -> Result<()> {
+        validate_sheet_name(new_name)?;
+        let mut g = self.inner.lock().unwrap();
+        let idx = g.sheets.iter().position(|s| s.name == old_name).ok_or_else(|| OxlError::NotFound(format!("sheet '{old_name}' not found")))?;
+        if old_name == new_name { return Ok(()); }
+        if g.sheets.iter().enumerate().any(|(i, s)| i != idx && s.name.eq_ignore_ascii_case(new_name)) {
+            return Err(OxlError::DuplicateKey(format!("sheet '{new_name}' already exists")));
+        }
+        let wb_part = g.workbook_part.clone();
+        {
+            let tree = g.package.xml_mut(&wb_part)?;
+            if let Some(root) = tree.root() {
+                if let Some(sheets_node) = tree.find_child_local(root, "sheets") {
+                    for sid in tree.find_children_local(sheets_node, "sheet") {
+                        if tree.element(sid).and_then(|e| e.attr("name")) == Some(old_name) {
+                            if let Some(el) = tree.element_mut(sid) { el.set_attr("name", new_name.to_string()); }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        g.sheets[idx].name = new_name.to_string();
+        Ok(())
+    }
+
     pub fn tables(&self) -> Result<Vec<TableMeta>> { let mut g = self.inner.lock().unwrap(); g.discover_tables() }
 
     pub fn table_meta(&self, name: &str) -> Result<TableMeta> { let mut g = self.inner.lock().unwrap(); g.find_table(name) }
@@ -1372,3 +1489,13 @@ fn needs_xml_space_preserve(s: &str) -> bool {
 }
 
 fn format_number(n: f64) -> String { if n.fract() == 0.0 && n.abs() < 1e15 { format!("{}", n as i64) } else { format!("{n}") } }
+
+fn validate_sheet_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.chars().count() > 31 {
+        return Err(OxlError::InvalidRef(format!("sheet name '{name}' must be 1..=31 characters")));
+    }
+    if name.chars().any(|c| matches!(c, ':' | '\\' | '/' | '?' | '*' | '[' | ']')) {
+        return Err(OxlError::InvalidRef(format!("sheet name '{name}' contains forbidden characters")));
+    }
+    Ok(())
+}

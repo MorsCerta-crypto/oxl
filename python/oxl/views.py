@@ -20,7 +20,7 @@ from typing import Any, Iterator
 from . import _native
 from .build import XmlExpr
 
-__all__ = ["Workbook", "Sheet", "Cell", "Range", "Table", "TableRow", "Tables", "SheetXml", "PackageView"]
+__all__ = ["Workbook", "Sheet", "Cell", "Range", "Table", "TableRow", "Tables", "SheetXml", "PackageView", "compare"]
 
 
 class PackageView:
@@ -148,6 +148,32 @@ class Sheet:
             return
         if isinstance(val, str) and val.startswith("="): self._native.set_cell_formula(self.name, ref, val)
         else: self._native.set_cell_value(self.name, ref, val)
+
+    def clear(self, ref: str) -> int:
+        "Clear cell values and formulas in `ref` (single cell or A1:D10 range), preserving styles."
+        return self._native.clear_range(self.name, ref)
+
+    def to_markdown(self, ref: str | None = None, *, max_rows: int = 30, max_cols: int = 15, formulas: bool = False) -> str:
+        "Render `ref` (or the sheet's used range, bounded by `max_rows`x`max_cols`) as a compact Markdown table."
+        target = ref or self.dimension
+        if not target: return f"*(empty sheet {self.name!r})*"
+        if ":" not in target: target = f"{target}:{target}"
+        grid = self._native.get_range(self.name, target)
+        total_r, total_c = len(grid), (len(grid[0]) if grid else 0)
+        grid = [row[:max_cols] for row in grid[:max_rows]]
+        if not grid or not grid[0]: return f"*(empty range {target})*"
+        def _fmt(c: dict[str, Any]) -> str:
+            val = c["formula"] if (formulas and c["formula"]) else c["value"]
+            if val is None: return ""
+            return str(val).replace("|", r"\|").replace("\n", " ")
+        col_letters = ["".join(ch for ch in c["ref"] if ch.isalpha()) for c in grid[0]]
+        lines = ["| Row | " + " | ".join(col_letters) + " |", "|---:|" + "|".join(["---"] * len(col_letters)) + "|"]
+        for row in grid:
+            rnum = "".join(ch for ch in row[0]["ref"] if ch.isdigit())
+            lines.append(f"| {rnum} | " + " | ".join(_fmt(c) for c in row) + " |")
+        if total_r > max_rows or total_c > max_cols:
+            lines.append(f"\n*(showing {len(grid)}/{total_r} rows, {len(grid[0])}/{total_c} cols of `{target}`)*")
+        return "\n".join(lines)
 
     def __repr__(self) -> str:
         dim = self.dimension
@@ -282,6 +308,36 @@ class Workbook:
         "Return all formula cells `(sheet, ref)` transitively depending on `sheet!ref`."
         return self._native.dependents(sheet, ref)
 
+    def add_sheet(self, name: str) -> Sheet:
+        "Add a blank worksheet `name` and return its `Sheet` view."
+        self._native.add_sheet(name)
+        return Sheet(self._native, name)
+
+    def remove_sheet(self, name: str) -> None:
+        "Remove worksheet `name` (raises if it is the last remaining sheet)."
+        self._native.remove_sheet(name)
+
+    def rename_sheet(self, old_name: str, new_name: str) -> Sheet:
+        "Rename worksheet `old_name` to `new_name` and return its `Sheet` view."
+        self._native.rename_sheet(old_name, new_name)
+        return Sheet(self._native, new_name)
+
+    def overview(self, *, max_sample_rows: int = 5, max_cols: int = 12) -> str:
+        "Return a compact Markdown overview of sheets, dimensions, tables, defined names, and sample rows."
+        parts = [f"Sheets ({len(self.sheets)}): {', '.join(self.sheets)}"]
+        if self.tables:
+            tlist = ", ".join(f"{t.name} ({t.sheet}!{t.ref}, cols={t.columns})" for t in self.tables)
+            parts.append(f"Tables: {tlist}")
+        if self.names:
+            nlist = ", ".join(f"{k}={v}" for k, v in list(self.names.items())[:15])
+            parts.append(f"Defined names: {nlist}")
+        for sname in self.sheets:
+            sh = self[sname]
+            dim = sh.dimension or "empty"
+            parts.append(f"\n### {sname} (`{dim}`)")
+            if sh.dimension: parts.append(sh.to_markdown(max_rows=max_sample_rows, max_cols=max_cols))
+        return "\n".join(parts)
+
     def diff(self) -> dict[str, Any]: return self._native.diff()
     def validate(self) -> dict[str, Any]: return self._native.validate()
     def to_bytes(self) -> bytes: return self._native.to_bytes()
@@ -290,3 +346,14 @@ class Workbook:
     def __repr__(self) -> str:
         src = f"{self._source!r}, " if self._source else ""
         return f"Workbook({src}sheets={self.sheets!r}, tables={self.tables.names()!r})"
+
+
+def _coerce_wb(src: Workbook | str | Path | bytes | bytearray) -> Workbook:
+    if isinstance(src, Workbook): return src
+    if isinstance(src, (bytes, bytearray)): return Workbook.from_bytes(bytes(src))
+    return Workbook.open(src)
+
+
+def compare(before: Workbook | str | Path | bytes, after: Workbook | str | Path | bytes) -> dict[str, Any]:
+    "Compare two `.xlsx` workbooks semantically across sheets, cells (values and formulas), and tables."
+    return _native.compare(_coerce_wb(before)._native, _coerce_wb(after)._native)

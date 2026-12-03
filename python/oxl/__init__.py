@@ -7,6 +7,6 @@ from .views import *
 
 __all__ = [
     "__version__", "Workbook", "Sheet", "Cell", "Range", "Table", "TableRow", "Tables",
-    "SheetXml", "PackageView", "E", "XmlExpr", "e",
+    "SheetXml", "PackageView", "compare", "E", "XmlExpr", "e",
     "OxlError", "NotFoundError", "DuplicateKeyError", "UnsupportedError",
 ]

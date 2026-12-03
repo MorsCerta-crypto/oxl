@@ -357,3 +357,48 @@ def test_shared_formulas_defined_names_whole_columns_xlookup_sumproduct_ifna() -
     assert sh["F4"].value == 999
     assert sh["F5"].value == "#DIV/0!"
     assert ("Daten", "F2") in sh["B3"].dependents
+
+
+def test_compare_and_sheet_ops():
+    from oxl import Workbook, compare, DuplicateKeyError, OxlError
+    import oxl.skill
+
+    wb1 = Workbook.new()
+    sh = wb1["Sheet1"]
+    sh["A1:C2"] = [["Posten", "Netto", "Brutto"], ["Haus", 500000, "=B2*1.19"]]
+    wb1.recalculate()
+    orig_bytes = wb1.to_bytes()
+
+    wb2 = Workbook.from_bytes(orig_bytes)
+    wb2.rename_sheet("Sheet1", "Kalkulation")
+    plan = wb2.add_sheet("Tilgung")
+    plan["A1:B2"] = [["Jahr", "Rate"], [1, 2200]]
+    assert wb2.sheets == ["Kalkulation", "Tilgung"]
+
+    with pytest.raises(DuplicateKeyError): wb2.add_sheet("tilgung")
+    wb2.remove_sheet("Tilgung")
+    assert wb2.sheets == ["Kalkulation"]
+    with pytest.raises(OxlError): wb2.remove_sheet("Kalkulation")
+
+    wb2.rename_sheet("Kalkulation", "Sheet1")
+    wb2["Sheet1"]["B2"] = 600000
+    wb2["Sheet1"]["B3"] = 100
+    wb2.recalculate()
+    assert wb2["Sheet1"].clear("B3") == 1
+    assert wb2["Sheet1"]["B3"].value is None
+
+    wb2.add_sheet("Notizen")["A1"] = "Kunde A"
+    diff = compare(orig_bytes, wb2)
+    assert diff["added_sheets"] == ["Notizen"]
+    assert diff["removed_sheets"] == []
+    changed = {(c["sheet"], c["ref"]): c for c in diff["cells"]}
+    assert changed[("Sheet1", "B2")]["kind"] == "value"
+    assert changed[("Sheet1", "B2")]["old_value"] == "500000"
+    assert changed[("Sheet1", "B2")]["new_value"] == "600000"
+    assert changed[("Sheet1", "C2")]["kind"] == "value"
+    assert changed[("Notizen", "A1")]["kind"] == "added"
+
+    ov = wb2.overview()
+    assert "Sheet1" in ov and "600000" in ov
+    assert "| Row | A | B | C |" in wb2["Sheet1"].to_markdown()
+    assert oxl.skill.__doc__ and "compare(before, after)" in oxl.skill.__doc__

@@ -100,6 +100,13 @@ impl PyWorkbook {
     fn new() -> PyResult<Self> { let wb = Workbook::new().map_err(to_py_err)?; Ok(Self { inner: wb }) }
 
     fn sheet_names(&self) -> Vec<String> { self.inner.sheet_names() }
+    fn add_sheet(&self, name: &str) -> PyResult<()> { self.inner.add_sheet(name).map_err(to_py_err) }
+    fn remove_sheet(&self, name: &str) -> PyResult<()> { self.inner.remove_sheet(name).map_err(to_py_err) }
+    fn rename_sheet(&self, old_name: &str, new_name: &str) -> PyResult<()> { self.inner.rename_sheet(old_name, new_name).map_err(to_py_err) }
+    fn clear_range(&self, sheet: &str, ref_a1: &str) -> PyResult<usize> { self.inner.clear_range(sheet, ref_a1).map_err(to_py_err) }
+    fn occupied_cells(&self, sheet: &str) -> PyResult<Vec<String>> {
+        Ok(self.inner.occupied_cells(sheet).map_err(to_py_err)?.into_iter().map(|c| c.to_a1()).collect())
+    }
 
     fn sheet_dimension(&self, sheet: &str) -> PyResult<Option<String>> { self.inner.sheet_dimension(sheet).map_err(to_py_err) }
 
@@ -321,10 +328,47 @@ fn rows_to_py<'py>(py: Python<'py>, rows: Vec<oxl::workbook::TableRowData>) -> P
     Ok(out)
 }
 
+#[pyfunction]
+fn compare<'py>(py: Python<'py>, before: &PyWorkbook, after: &PyWorkbook) -> PyResult<Bound<'py, PyDict>> {
+    let report = oxl::compare(&before.inner, &after.inner).map_err(to_py_err)?;
+    let d = PyDict::new(py);
+    d.set_item("added_sheets", report.added_sheets)?;
+    d.set_item("removed_sheets", report.removed_sheets)?;
+    d.set_item("summary", report.summary)?;
+
+    let cells = PyList::empty(py);
+    for c in report.cells {
+        let cd = PyDict::new(py);
+        cd.set_item("sheet", c.sheet)?;
+        cd.set_item("ref", c.cell_ref)?;
+        cd.set_item("kind", c.kind)?;
+        cd.set_item("old_value", c.old_value)?;
+        cd.set_item("new_value", c.new_value)?;
+        cd.set_item("old_formula", c.old_formula)?;
+        cd.set_item("new_formula", c.new_formula)?;
+        cells.append(cd)?;
+    }
+    d.set_item("cells", cells)?;
+
+    let tables = PyList::empty(py);
+    for t in report.tables {
+        let td = PyDict::new(py);
+        td.set_item("table", t.table)?;
+        td.set_item("sheet", t.sheet)?;
+        td.set_item("kind", t.kind)?;
+        td.set_item("old_ref", t.old_ref)?;
+        td.set_item("new_ref", t.new_ref)?;
+        tables.append(td)?;
+    }
+    d.set_item("tables", tables)?;
+    Ok(d)
+}
+
 #[pymodule]
 pub fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<PyWorkbook>()?;
+    m.add_function(wrap_pyfunction!(compare, m)?)?;
     m.add("OxlError", py.get_type::<PyOxlError>())?;
     m.add("NotFoundError", py.get_type::<PyNotFoundError>())?;
     m.add("DuplicateKeyError", py.get_type::<PyDuplicateKeyError>())?;

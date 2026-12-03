@@ -29,6 +29,9 @@ Issues = "https://github.com/MorsCerta-crypto/oxl/issues"
 [project.entry-points.fastship]
 oxl = "oxl._modidx:d"
 
+[project.entry-points.pyskills]
+oxl = "oxl.skill"
+
 [tool.maturin]
 manifest-path = "py/Cargo.toml"
 python-source = "python"
