@@ -361,10 +361,7 @@ impl Workbook {
 
     /// Clear values and formulas in a cell (`B2`) or range (`A2:D10`) while preserving cell styles.
     pub fn clear_range(&self, sheet_name: &str, ref_a1: &str) -> Result<usize> {
-        let range = if ref_a1.contains(':') { RangeRef::parse(ref_a1)? } else {
-            let c = CellRef::parse(ref_a1)?;
-            RangeRef { start: c, end: c }
-        };
+        let range = if ref_a1.contains(':') { RangeRef::parse(ref_a1)? } else { let c = CellRef::parse(ref_a1)?; RangeRef { start: c, end: c } };
         let mut g = self.inner.lock().unwrap();
         let part = g.sheet_part(sheet_name)?.to_string();
         g.ensure_sheet_index(&part)?;
@@ -386,9 +383,7 @@ impl Workbook {
     pub fn add_sheet(&self, name: &str) -> Result<()> {
         validate_sheet_name(name)?;
         let mut g = self.inner.lock().unwrap();
-        if g.sheets.iter().any(|s| s.name.eq_ignore_ascii_case(name)) {
-            return Err(OxlError::DuplicateKey(format!("sheet '{name}' already exists")));
-        }
+        if g.sheets.iter().any(|s| s.name.eq_ignore_ascii_case(name)) { return Err(OxlError::DuplicateKey(format!("sheet '{name}' already exists"))); }
         let next_sheet_id = g.sheets.iter().filter_map(|s| s.sheet_id.parse::<u32>().ok()).max().unwrap_or(0) + 1;
         let mut n = next_sheet_id;
         let part_path = loop {
@@ -397,7 +392,8 @@ impl Workbook {
             n += 1;
         };
         let target = part_path.strip_prefix("xl/").unwrap_or(&part_path).to_string();
-        let sheet_xml = format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="{}"><sheetData/></worksheet>"#, schema::NS_SPREADSHEETML);
+        let sheet_xml =
+            format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="{}"><sheetData/></worksheet>"#, schema::NS_SPREADSHEETML);
         g.package.set_xml_part(&part_path, XmlTree::parse(sheet_xml.as_bytes())?);
         g.package.ensure_content_type_override(&part_path, schema::CT_WORKSHEET)?;
         let wb_part = g.workbook_part.clone();
@@ -406,9 +402,8 @@ impl Workbook {
             let tree = g.package.xml_mut(&wb_part)?;
             let root = tree.root().ok_or_else(|| OxlError::Package("workbook.xml missing root".into()))?;
             let sheets_node = tree.find_child_local(root, "sheets").ok_or_else(|| OxlError::Package("workbook.xml missing <sheets>".into()))?;
-            let el = tree.create_element("sheet", vec![
-                ("name".into(), name.to_string()), ("sheetId".into(), next_sheet_id.to_string()), ("r:id".into(), rel_id.clone()),
-            ])?;
+            let el = tree.create_element(
+                "sheet", vec![("name".into(), name.to_string()), ("sheetId".into(), next_sheet_id.to_string()), ("r:id".into(), rel_id.clone())])?;
             tree.append_child(sheets_node, el);
         }
         g.sheets.push(SheetMeta { name: name.to_string(), sheet_id: next_sheet_id.to_string(), rel_id, part_path });
@@ -1491,9 +1486,7 @@ fn needs_xml_space_preserve(s: &str) -> bool {
 fn format_number(n: f64) -> String { if n.fract() == 0.0 && n.abs() < 1e15 { format!("{}", n as i64) } else { format!("{n}") } }
 
 fn validate_sheet_name(name: &str) -> Result<()> {
-    if name.is_empty() || name.chars().count() > 31 {
-        return Err(OxlError::InvalidRef(format!("sheet name '{name}' must be 1..=31 characters")));
-    }
+    if name.is_empty() || name.chars().count() > 31 { return Err(OxlError::InvalidRef(format!("sheet name '{name}' must be 1..=31 characters"))); }
     if name.chars().any(|c| matches!(c, ':' | '\\' | '/' | '?' | '*' | '[' | ']')) {
         return Err(OxlError::InvalidRef(format!("sheet name '{name}' contains forbidden characters")));
     }

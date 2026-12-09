@@ -75,11 +75,7 @@ pub struct CompareTableDiff {
 /// Complete semantic diff between two `.xlsx` workbooks.
 #[derive(Debug, Clone, Default)]
 pub struct CompareReport {
-    pub added_sheets: Vec<String>,
-    pub removed_sheets: Vec<String>,
-    pub cells: Vec<CompareCellDiff>,
-    pub tables: Vec<CompareTableDiff>,
-    pub summary: String,
+    pub added_sheets: Vec<String>, pub removed_sheets: Vec<String>, pub cells: Vec<CompareCellDiff>, pub tables: Vec<CompareTableDiff>, pub summary: String
 }
 
 /// Compare two workbooks semantically across sheets, occupied cells (values and formulas), and tables.
@@ -106,24 +102,20 @@ pub fn compare(before: &Workbook, after: &Workbook) -> Result<CompareReport> {
                 let old_empty = old.value == CellValue::Empty && old.formula.is_none();
                 let new_empty = new.value == CellValue::Empty && new.formula.is_none();
                 let kind = if old_empty { "added" }
-                    else if new_empty { "removed" }
-                    else if old.formula != new.formula && old_val != new_val { "formula+value" }
-                    else if old.formula != new.formula { "formula" }
-                    else { "value" };
-                cells.push(CompareCellDiff {
-                    sheet: sheet.clone(), cell_ref: coord.to_a1(), kind: kind.into(),
-                    old_value: old_val, new_value: new_val, old_formula: old.formula, new_formula: new.formula,
-                });
+                else if new_empty { "removed" }
+                else if old.formula != new.formula && old_val != new_val { "formula+value" }
+                else if old.formula != new.formula { "formula" }
+                else { "value" };
+                cells.push(CompareCellDiff { sheet: sheet.clone(), cell_ref: coord.to_a1(), kind: kind.into(), old_value: old_val, new_value: new_val,
+                    old_formula: old.formula, new_formula: new.formula });
             }
         } else {
             for coord in after.occupied_cells(sheet)? {
                 let new = after.get_cell_by_ref(sheet, coord)?;
                 let new_val = new.value.as_display_string();
                 if new_val.is_none() && new.formula.is_none() { continue; }
-                cells.push(CompareCellDiff {
-                    sheet: sheet.clone(), cell_ref: coord.to_a1(), kind: "added".into(),
-                    old_value: None, new_value: new_val, old_formula: None, new_formula: new.formula,
-                });
+                cells.push(CompareCellDiff { sheet: sheet.clone(), cell_ref: coord.to_a1(), kind: "added".into(), old_value: None, new_value: new_val,
+                    old_formula: None, new_formula: new.formula });
             }
         }
     }
@@ -133,10 +125,11 @@ pub fn compare(before: &Workbook, after: &Workbook) -> Result<CompareReport> {
     let mut tables = Vec::new();
     for (name, (sheet, new_ref)) in &a_tables {
         match b_tables.get(name) {
-            None => tables.push(CompareTableDiff { table: name.clone(), sheet: sheet.clone(), kind: "added".into(), old_ref: None, new_ref: Some(new_ref.clone()) }),
-            Some((_, old_ref)) if old_ref != new_ref => tables.push(CompareTableDiff {
-                table: name.clone(), sheet: sheet.clone(), kind: "resized".into(), old_ref: Some(old_ref.clone()), new_ref: Some(new_ref.clone()),
-            }),
+            None => {
+                tables.push(CompareTableDiff { table: name.clone(), sheet: sheet.clone(), kind: "added".into(), old_ref: None, new_ref: Some(new_ref.clone()) })
+            }
+            Some((_, old_ref)) if old_ref != new_ref => tables.push(CompareTableDiff { table: name.clone(), sheet: sheet.clone(), kind: "resized".into(),
+                old_ref: Some(old_ref.clone()), new_ref: Some(new_ref.clone()) }),
             _ => {}
         }
     }

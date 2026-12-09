@@ -22,6 +22,9 @@ from .build import XmlExpr
 
 __all__ = ["Workbook", "Sheet", "Cell", "Range", "Table", "TableRow", "Tables", "SheetXml", "PackageView", "compare"]
 
+_FormulaCell = tuple[str, str]
+_ValueRow = list[Any]
+
 
 class PackageView:
     "Read-only inspection view over the underlying ZIP/OPC package."
@@ -81,7 +84,7 @@ class Cell:
     def style(self) -> int | None: return self._info()["style_index"]
 
     @property
-    def dependents(self) -> list[tuple[str, str]]:
+    def dependents(self) -> list[_FormulaCell]:
         "All formula cells `(sheet, ref)` transitively depending on this cell."
         return self._native.dependents(self._sheet, self.ref)
 
@@ -93,6 +96,9 @@ class Cell:
         return f"Cell({self._sheet}!{self.ref}, value={info['value']!r})"
 
 
+_CellRow = list[Cell]
+
+
 class Range:
     "Live view onto a rectangular A1:D10 range supporting block read and block write."
 
@@ -100,7 +106,7 @@ class Range:
         self._native, self._sheet, self.ref = native, sheet, ref.upper()
 
     @property
-    def values(self) -> list[list[Any]]:
+    def values(self) -> list[_ValueRow]:
         grid = self._native.get_range(self._sheet, self.ref)
         return [[c["value"] for c in row] for row in grid]
 
@@ -108,7 +114,7 @@ class Range:
     def values(self, rows: Any) -> None: self._native.set_range(self._sheet, self.ref, rows)
 
     @property
-    def cells(self) -> list[list[Cell]]:
+    def cells(self) -> list[_CellRow]:
         grid = self._native.get_range(self._sheet, self.ref)
         return [[Cell(self._native, self._sheet, c["ref"]) for c in row] for row in grid]
 
@@ -304,7 +310,7 @@ class Workbook:
         "Evaluate supported formulas in-process and write updated `<v>` caches back into the XML tree."
         return self._native.recalculate()
 
-    def dependents(self, sheet: str, ref: str) -> list[tuple[str, str]]:
+    def dependents(self, sheet: str, ref: str) -> list[_FormulaCell]:
         "Return all formula cells `(sheet, ref)` transitively depending on `sheet!ref`."
         return self._native.dependents(sheet, ref)
 
