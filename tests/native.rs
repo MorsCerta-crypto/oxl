@@ -316,6 +316,14 @@ fn calc_engine_sum_if_sumifs_errors_cycles_and_unsupported() {
     assert!(deps.contains(&("Sheet1".into(), "E1".into())));
     assert!(deps.contains(&("Sheet1".into(), "E2".into())));
     assert!(deps.contains(&("Sheet1".into(), "E3".into())));
+
+    let bytes = wb.to_bytes().unwrap();
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).unwrap();
+    let mut xml = String::new();
+    archive.by_name("xl/worksheets/sheet1.xml").unwrap().read_to_string(&mut xml).unwrap();
+    let tree = oxl::xml::XmlTree::parse(xml.as_bytes()).unwrap();
+    let dimension = tree.find_child_local(tree.root().unwrap(), "dimension").expect("written sheet has a used range");
+    assert_eq!(tree.element(dimension).unwrap().attr("ref"), Some("A1:H4"));
 }
 
 #[test]

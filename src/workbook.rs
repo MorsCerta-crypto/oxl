@@ -1431,6 +1431,11 @@ pub(crate) fn shift_a1_formula(formula: &str, drow: i64, dcol: i64) -> String {
 
 fn expand_sheet_dimension(tree: &mut XmlTree, coord: CellRef) -> Result<()> {
     let Some(root) = tree.root() else { return Ok(()); };
+    if tree.find_child_local(root, "dimension").is_none() {
+        let range = SheetIndex::build(tree).bounds.unwrap_or(RangeRef::new(coord, coord));
+        let dimension = tree.create_element("dimension", vec![("ref".into(), range.to_a1())])?;
+        tree.insert_in_schema_order(root, dimension);
+    }
     if let Some(dim_id) = tree.find_child_local(root, "dimension") {
         let current = tree.element(dim_id).and_then(|e| e.attr("ref")).and_then(|s| RangeRef::parse(s).ok());
         if let Some(mut range) = current {
