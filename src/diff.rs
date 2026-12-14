@@ -144,13 +144,12 @@ pub fn compare(before: &Workbook, after: &Workbook) -> Result<CompareReport> {
     }
 
     let graph = crate::audit::FormulaGraph::build(after)?;
-    let changed_set: std::collections::HashSet<(String, CellRef)> = cells.iter()
-        .filter_map(|c| CellRef::parse(&c.cell_ref).ok().map(|cr| (c.sheet.clone(), cr))).collect();
+    let changed_set: std::collections::HashSet<(String, CellRef)> =
+        cells.iter().filter_map(|c| CellRef::parse(&c.cell_ref).ok().map(|cr| (c.sheet.clone(), cr))).collect();
     for c in &mut cells {
         if c.old_formula != c.new_formula { c.role = "formula_changed".into(); }
         else if c.new_formula.is_some() {
-            let is_cascade = CellRef::parse(&c.cell_ref).ok()
-                .and_then(|cr| graph.forward.get(&(c.sheet.clone(), cr)))
+            let is_cascade = CellRef::parse(&c.cell_ref).ok().and_then(|cr| graph.forward.get(&(c.sheet.clone(), cr)))
                 .is_some_and(|preds| preds.iter().any(|p| changed_set.contains(p)));
             c.role = if is_cascade { "formula_cascade".into() } else { "input".into() };
         }

@@ -153,7 +153,7 @@ pub(crate) fn days_from_civil(y: i32, m: u8, d: u8) -> i64 {
 pub(crate) fn is_leap_year(y: i32) -> bool { (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 }
 
 pub(crate) fn days_in_month(y: i32, m: u8) -> u8 {
-    match m { 1 | 3 | 5 | 7 | 8 | 10 | 12 => 31, 4 | 6 | 9 | 11 => 30, 2 => if is_leap_year(y) { 29 } else { 28 }, _ => 30 }
+    match m { 1 | 3 | 5 | 7 | 8 | 10 | 12 => 31, 4 | 6 | 9 | 11 => 30, 2 => { if is_leap_year(y) { 29 } else { 28 } } _ => 30 }
 }
 
 pub(crate) fn serial_to_unix_days(serial: f64, date_1904: bool) -> Option<i64> {

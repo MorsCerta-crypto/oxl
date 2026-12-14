@@ -8,11 +8,11 @@
 //! - Honest partial evaluation: unknown functions return `Unsupported(name)` and propagate
 //!   cleanly, leaving affected cells `stale = true` with `fullCalcOnLoad="1"`.
 
+use crate::calc_funcs;
 use crate::coord::{CellRef, RangeRef};
 use crate::date;
 use crate::error::Result;
 use crate::workbook::{CellValue, TableMeta, Workbook};
-use crate::calc_funcs;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -420,7 +420,10 @@ impl Parser {
         let mut s = match self.bump() { Tok::Ident(id) => id, _ => String::new() };
         if matches!(self.peek(), Tok::Colon) && matches!(self.peek_next(), Tok::Ident(_)) {
             self.bump();
-            if let Tok::Ident(end) = self.bump() { s.push(':'); s.push_str(&end); }
+            if let Tok::Ident(end) = self.bump() {
+                s.push(':');
+                s.push_str(&end);
+            }
         }
         s
     }
@@ -664,7 +667,9 @@ impl<'a> Evaluator<'a> {
         u.contains("SUBTOTAL(") || (include_aggregate && u.contains("AGGREGATE("))
     }
 
-    fn collect_filtered_arg(&mut self, expr: &Expr, sheet: &str, cell: CellRef, skip_hidden: bool, skip_nested: bool, skip_agg: bool, out: &mut Vec<EvalValue>) -> Option<EvalValue> {
+    fn collect_filtered_arg(
+        &mut self, expr: &Expr, sheet: &str, cell: CellRef, skip_hidden: bool, skip_nested: bool, skip_agg: bool, out: &mut Vec<EvalValue>
+    ) -> Option<EvalValue> {
         match expr {
             Expr::Range { sheet: s_opt, range } => {
                 let s = s_opt.as_deref().unwrap_or(sheet);
@@ -699,7 +704,9 @@ impl<'a> Evaluator<'a> {
     fn eval_subtotal(&mut self, args: &[Expr], sheet: &str, cell: CellRef) -> EvalValue {
         if args.len() < 2 { return EvalValue::Error("#VALUE!".into()); }
         let code = match self.eval_expr(&args[0], sheet, cell).to_number() { Ok(n) => n.trunc() as i32, Err(e) => return e };
-        let (func_num, skip_hidden) = if (1..=11).contains(&code) { (code, false) } else if (101..=111).contains(&code) { (code - 100, true) } else { return EvalValue::Error("#VALUE!".into()); };
+        let (func_num, skip_hidden) = if (1..=11).contains(&code) { (code, false) }
+        else if (101..=111).contains(&code) { (code - 100, true) }
+        else { return EvalValue::Error("#VALUE!".into()); };
         let mut vals = Vec::new();
         for a in &args[1..] { if let Some(stop) = self.collect_filtered_arg(a, sheet, cell, skip_hidden, true, false, &mut vals) { return stop; } }
         calc_funcs::aggregate_values(func_num, &vals, false, None)
@@ -718,19 +725,17 @@ impl<'a> Evaluator<'a> {
             (&args[2..args.len() - 1], Some(k))
         } else { (&args[2..], None) };
         let mut vals = Vec::new();
-        for a in ref_args { if let Some(stop) = self.collect_filtered_arg(a, sheet, cell, skip_hidden, skip_nested, true, &mut vals) { return stop; } }
+        for a in ref_args {
+            if let Some(stop) = self.collect_filtered_arg(a, sheet, cell, skip_hidden, skip_nested, true, &mut vals) { return stop; }
+        }
         calc_funcs::aggregate_values(func_num, &vals, ignore_errors, k_opt)
     }
 }
 
 fn eval_unary(op: UnaryOp, v: EvalValue) -> EvalValue {
-    if let EvalValue::Range(rows) = v {
-        return EvalValue::Range(rows.into_iter().map(|r| r.into_iter().map(|c| eval_unary(op, c)).collect()).collect());
-    }
+    if let EvalValue::Range(rows) = v { return EvalValue::Range(rows.into_iter().map(|r| r.into_iter().map(|c| eval_unary(op, c)).collect()).collect()); }
     match v.to_number() {
-        Ok(n) => match op {
-            UnaryOp::Plus => EvalValue::Number(n), UnaryOp::Neg => EvalValue::Number(-n), UnaryOp::Percent => EvalValue::Number(n / 100.0)
-        },
+        Ok(n) => match op { UnaryOp::Plus => EvalValue::Number(n), UnaryOp::Neg => EvalValue::Number(-n), UnaryOp::Percent => EvalValue::Number(n / 100.0) },
         Err(e) => e,
     }
 }
@@ -743,7 +748,7 @@ fn eval_binary_scalar(op: BinOp, l: EvalValue, r: EvalValue) -> EvalValue {
             let (Ok(a), Ok(b)) = (l.to_number(), r.to_number()) else { return EvalValue::Error("#VALUE!".into()); };
             match op {
                 BinOp::Add => EvalValue::Number(a + b), BinOp::Sub => EvalValue::Number(a - b), BinOp::Mul => EvalValue::Number(a * b),
-                BinOp::Div => if b == 0.0 { EvalValue::Error("#DIV/0!".into()) } else { EvalValue::Number(a / b) },
+                BinOp::Div => { if b == 0.0 { EvalValue::Error("#DIV/0!".into()) } else { EvalValue::Number(a / b) } }
                 BinOp::Pow => EvalValue::Number(a.powf(b)), _ => unreachable!()
             }
         }
@@ -783,21 +788,26 @@ pub(crate) fn compare_excel(a: &EvalValue, b: &EvalValue) -> i8 {
     let a = if matches!(a, EvalValue::Omitted) { &EvalValue::Empty } else { a };
     let b = if matches!(b, EvalValue::Omitted) { &EvalValue::Empty } else { b };
     match (a, b) {
-        (EvalValue::Empty, EvalValue::Empty) => 0, (EvalValue::Empty, EvalValue::Number(n)) => if n.abs() <= 1e-30 { 0 } else { 0.0f64.total_cmp(n) as i8 },
-        (EvalValue::Number(n), EvalValue::Empty) => if n.abs() <= 1e-30 { 0 } else { n.total_cmp(&0.0) as i8 },
+        (EvalValue::Empty, EvalValue::Empty) => 0,
+        (EvalValue::Empty, EvalValue::Number(n)) => { if n.abs() <= 1e-30 { 0 } else { 0.0f64.total_cmp(n) as i8 } }
+        (EvalValue::Number(n), EvalValue::Empty) => { if n.abs() <= 1e-30 { 0 } else { n.total_cmp(&0.0) as i8 } }
         (EvalValue::Empty, EvalValue::Text(s)) => "".cmp(s.as_str()) as i8,
-        (EvalValue::Text(s), EvalValue::Empty) => s.as_str().cmp("") as i8, (EvalValue::Empty, EvalValue::Bool(v)) => false.cmp(v) as i8,
+        (EvalValue::Text(s), EvalValue::Empty) => s.as_str().cmp("") as i8,
+        (EvalValue::Empty, EvalValue::Bool(v)) => false.cmp(v) as i8,
         (EvalValue::Bool(v), EvalValue::Empty) => v.cmp(&false) as i8,
         (EvalValue::Number(x), EvalValue::Number(y)) => {
             let tol = 1e-12 * x.abs().max(y.abs()).max(1e-30);
             if (x - y).abs() <= tol { 0 } else if x < y { -1 } else { 1 }
         }
-        (EvalValue::Text(x), EvalValue::Text(y)) => x.to_lowercase().cmp(&y.to_lowercase()) as i8, (EvalValue::Bool(x), EvalValue::Bool(y)) => x.cmp(y) as i8,
-        _ => type_rank(a).cmp(&type_rank(b)) as i8
+        (EvalValue::Text(x), EvalValue::Text(y)) => x.to_lowercase().cmp(&y.to_lowercase()) as i8,
+        (EvalValue::Bool(x), EvalValue::Bool(y)) => x.cmp(y) as i8,
+        _ => type_rank(a).cmp(&type_rank(b)) as i8,
     }
 }
 
-fn type_rank(v: &EvalValue) -> u8 { match v { EvalValue::Number(_) | EvalValue::Empty | EvalValue::Omitted => 0, EvalValue::Text(_) => 1, EvalValue::Bool(_) => 2, _ => 3 } }
+fn type_rank(v: &EvalValue) -> u8 {
+    match v { EvalValue::Number(_) | EvalValue::Empty | EvalValue::Omitted => 0, EvalValue::Text(_) => 1, EvalValue::Bool(_) => 2, _ => 3 }
+}
 
 fn dispatch_eager_function(name: &str, args: &[EvalValue], date_1904: bool) -> EvalValue {
     match name {
@@ -972,7 +982,6 @@ fn dispatch_eager_function(name: &str, args: &[EvalValue], date_1904: bool) -> E
     }
 }
 
-
 fn eval_sumproduct(args: &[EvalValue]) -> EvalValue {
     if args.is_empty() { return EvalValue::Error("#VALUE!".into()); }
     let mut arrays: Vec<Vec<EvalValue>> = Vec::with_capacity(args.len());
@@ -1057,11 +1066,8 @@ pub(crate) fn collect_expr_deps(
 // ---------------------------------------------------------------------------
 
 pub(crate) struct EvalSnapshot {
-    pub evaluated: Vec<(String, CellRef, CellValue)>,
-    pub unsupported: Vec<(String, CellRef, String)>,
-    pub errors: Vec<(String, CellRef, String)>,
-    pub cycles: Vec<(String, CellRef)>,
-    pub values: HashMap<(String, CellRef), EvalValue>,
+    pub evaluated: Vec<(String, CellRef, CellValue)>, pub unsupported: Vec<(String, CellRef, String)>, pub errors: Vec<(String, CellRef, String)>,
+    pub cycles: Vec<(String, CellRef)>, pub values: HashMap<(String, CellRef), EvalValue>
 }
 
 pub(crate) fn evaluate_all(wb: &Workbook) -> Result<EvalSnapshot> {
@@ -1088,12 +1094,10 @@ impl Workbook {
     /// directly back into the live XML trees.
     pub fn recalculate(&self) -> Result<CalcReport> {
         let snap = evaluate_all(self)?;
-        let report = CalcReport {
-            evaluated: snap.evaluated.len(),
+        let report = CalcReport { evaluated: snap.evaluated.len(),
             unsupported: snap.unsupported.iter().map(|(s, c, r)| CalcIssue { sheet: s.clone(), cell_ref: c.to_a1(), reason: r.clone() }).collect(),
-            errors: snap.errors.iter().map(|(s, c, r)| CalcIssue { sheet: s.clone(), cell_ref: c.to_a1(), reason: r.clone() }).collect(),
-            cycles: snap.cycles.iter().map(|(s, c)| CalcIssue { sheet: s.clone(), cell_ref: c.to_a1(), reason: "circular formula reference detected".into() }).collect(),
-        };
+            errors: snap.errors.iter().map(|(s, c, r)| CalcIssue { sheet: s.clone(), cell_ref: c.to_a1(), reason: r.clone() }).collect(), cycles: snap.cycles
+                .iter().map(|(s, c)| CalcIssue { sheet: s.clone(), cell_ref: c.to_a1(), reason: "circular formula reference detected".into() }).collect() };
         let mut unsup: Vec<(String, CellRef)> = snap.unsupported.into_iter().map(|(s, c, _)| (s, c)).collect();
         unsup.extend(snap.cycles);
         self.apply_calc_results(snap.evaluated, unsup)?;

@@ -712,9 +712,7 @@ impl Workbook {
         let Some(sd) = tree.find_child_local(root, "sheetData") else { return Ok(hidden); };
         for row_id in tree.find_children_local(sd, "row") {
             let Some(el) = tree.element(row_id) else { continue; };
-            if matches!(el.attr("hidden"), Some("1" | "true")) {
-                if let Some(rn) = el.attr("r").and_then(|r| r.parse::<u32>().ok()) { hidden.insert(rn); }
-            }
+            if matches!(el.attr("hidden"), Some("1" | "true")) { if let Some(rn) = el.attr("r").and_then(|r| r.parse::<u32>().ok()) { hidden.insert(rn); } }
         }
         Ok(hidden)
     }
@@ -725,13 +723,11 @@ impl Workbook {
         let mut g = self.inner.lock().unwrap();
         let part = g.sheet_part(sheet_name)?.to_string();
         let sheet_bytes = g.package.read_raw(&part)?;
-        let (sst_bytes, sst_entries) = if let Some(ref cache) = g.sst {
-            (None, Some(cache.entries.clone()))
-        } else {
+        let (sst_bytes, sst_entries) = if let Some(ref cache) = g.sst { (None, Some(cache.entries.clone())) } else {
             let wb_part = g.workbook_part.clone();
             let rels = g.package.relationships(&wb_part)?;
-            let sp = rels.iter().find(|r| r.rel_type == schema::REL_SHARED_STRINGS)
-                .map(|r| package::resolve_target(&wb_part, &r.target)).filter(|p| g.package.has_part(p));
+            let sp = rels.iter().find(|r| r.rel_type == schema::REL_SHARED_STRINGS).map(|r| package::resolve_target(&wb_part, &r.target))
+                .filter(|p| g.package.has_part(p));
             let raw = match sp { Some(p) => Some(g.package.read_raw(&p)?), None => None };
             (raw, None)
         };
@@ -1459,16 +1455,11 @@ fn write_cell_v_node(tree: &mut XmlTree, cid: NodeId, val: &CellValue, sst_idx: 
         CellValue::DateTime { year, month, day, hour, minute, second } => {
             (None, Some(format_number(date::ymdhms_to_serial(*year, *month, *day, *hour, *minute, *second, date_1904))))
         }
-        CellValue::Text(s) => match sst_idx {
-            Some(idx) => (Some("s"), Some(idx.to_string())),
-            None => (Some("str"), Some(s.clone())),
-        },
+        CellValue::Text(s) => match sst_idx { Some(idx) => (Some("s"), Some(idx.to_string())), None => (Some("str"), Some(s.clone())) },
         CellValue::Bool(b) => (Some("b"), Some(if *b { "1" } else { "0" }.into())),
         CellValue::Error(e) => (Some("e"), Some(e.clone())),
     };
-    if let Some(el) = tree.element_mut(cid) {
-        if let Some(t) = t_attr { el.set_attr("t", t); } else { el.remove_attr("t"); }
-    }
+    if let Some(el) = tree.element_mut(cid) { if let Some(t) = t_attr { el.set_attr("t", t); } else { el.remove_attr("t"); } }
     if let Some(txt) = text {
         let v = tree.create_element("v", Vec::new())?;
         tree.set_text(v, txt)?;

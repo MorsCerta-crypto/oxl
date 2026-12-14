@@ -1,7 +1,7 @@
 //! Built-in Excel function implementations (rounding, dates/workdays, financial,
 //! lookup, conditional aggregation, dynamic arrays, text/conversion, and subtotal stats).
 
-use crate::calc::{compare_excel, eval_binary, BinOp, EvalValue};
+use crate::calc::{BinOp, EvalValue, compare_excel, eval_binary};
 use crate::date;
 use std::collections::HashSet;
 
@@ -10,10 +10,7 @@ use std::collections::HashSet;
 // ---------------------------------------------------------------------------
 
 /// Clean IEEE-754 noise to Excel's 15 significant digits before rounding.
-pub(crate) fn clean_sig15(n: f64) -> f64 {
-    if !n.is_finite() || n == 0.0 { return 0.0; }
-    format!("{n:.14e}").parse::<f64>().unwrap_or(n)
-}
+pub(crate) fn clean_sig15(n: f64) -> f64 { if !n.is_finite() || n == 0.0 { return 0.0; } format!("{n:.14e}").parse::<f64>().unwrap_or(n) }
 
 /// Excel half-away-from-zero rounding (`ROUND`), `ROUNDUP`, `ROUNDDOWN` / `TRUNC`.
 pub(crate) fn excel_round(n: f64, digits: i32, mode: i8) -> f64 {
@@ -44,9 +41,8 @@ pub(crate) fn matches_wildcard(text: &str, pattern: &str) -> bool {
     while let Some(c) = it.next() {
         match c {
             '~' => pat.push(Pat::Lit(it.next().unwrap_or('~').to_ascii_lowercase())),
-            '*' => { if !matches!(pat.last(), Some(Pat::Any)) { pat.push(Pat::Any); } }
-            '?' => pat.push(Pat::One),
-            ch => pat.push(Pat::Lit(ch.to_ascii_lowercase())),
+            '*' => { if !matches!(pat.last(), Some(Pat::Any)) { pat.push(Pat::Any); } } '?' => pat.push(Pat::One),
+            ch => pat.push(Pat::Lit(ch.to_ascii_lowercase()))
         }
     }
     let s: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
@@ -54,13 +50,30 @@ pub(crate) fn matches_wildcard(text: &str, pattern: &str) -> bool {
     while si < s.len() {
         if pi < pat.len() {
             match pat[pi] {
-                Pat::One => { si += 1; pi += 1; continue; }
-                Pat::Lit(c) if c == s[si] => { si += 1; pi += 1; continue; }
-                Pat::Any => { star = Some(pi); match_i = si; pi += 1; continue; }
+                Pat::One => {
+                    si += 1;
+                    pi += 1;
+                    continue;
+                }
+                Pat::Lit(c) if c == s[si] => {
+                    si += 1;
+                    pi += 1;
+                    continue;
+                }
+                Pat::Any => {
+                    star = Some(pi);
+                    match_i = si;
+                    pi += 1;
+                    continue;
+                }
                 _ => {}
             }
         }
-        if let Some(sp) = star { match_i += 1; si = match_i; pi = sp + 1; } else { return false; }
+        if let Some(sp) = star {
+            match_i += 1;
+            si = match_i;
+            pi = sp + 1;
+        } else { return false; }
     }
     while pi < pat.len() && matches!(pat[pi], Pat::Any) { pi += 1; }
     pi == pat.len()
@@ -92,15 +105,13 @@ pub(crate) fn eval_rounding(name: &str, args: &[EvalValue]) -> EvalValue {
             if args.len() != 2 { return EvalValue::Error("#VALUE!".into()); }
             let mode = match name { "ROUND" => 0, "ROUNDUP" => 1, _ => -1 };
             match (args[0].to_number(), args[1].to_number()) {
-                (Ok(n), Ok(d)) => num_or_err(excel_round(n, d.trunc() as i32, mode)),
-                (Err(e), _) | (_, Err(e)) => e,
+                (Ok(n), Ok(d)) => num_or_err(excel_round(n, d.trunc() as i32, mode)), (Err(e), _) | (_, Err(e)) => e
             }
         }
         "TRUNC" => {
             if args.is_empty() || args.len() > 2 { return EvalValue::Error("#VALUE!".into()); }
             match (args[0].to_number(), opt_num(args, 1, 0.0)) {
-                (Ok(n), Ok(d)) => num_or_err(excel_round(n, d.trunc() as i32, -1)),
-                (Err(e), _) | (_, Err(e)) => e,
+                (Ok(n), Ok(d)) => num_or_err(excel_round(n, d.trunc() as i32, -1)), (Err(e), _) | (_, Err(e)) => e
             }
         }
         "MROUND" => {
@@ -132,10 +143,7 @@ pub(crate) fn eval_rounding(name: &str, args: &[EvalValue]) -> EvalValue {
             let res = if n < 0.0 && ((is_math && mode != 0.0) || (!is_math && sig < 0.0)) {
                 let r = if is_ceil { (-q).ceil() } else { (-q).floor() };
                 -r * s
-            } else {
-                let r = if is_ceil { q.ceil() } else { q.floor() };
-                r * s
-            };
+            } else { let r = if is_ceil { q.ceil() } else { q.floor() }; r * s };
             num_or_err(clean_sig15(res))
         }
         _ => unreachable!(),
@@ -160,15 +168,11 @@ fn parse_iso_or_de_date(s: &str, date_1904: bool) -> Option<f64> {
     let t = s.trim();
     if let Some((y, m, d)) = t.split_once('-').and_then(|(y, r)| r.split_once('-').map(|(m, d)| (y, m, d))) {
         let (y, m, d): (i32, u8, u8) = (y.parse().ok()?, m.parse().ok()?, d.parse().ok()?);
-        if (1..=12).contains(&m) && (1..=date::days_in_month(y, m)).contains(&d) {
-            return Some(date::ymdhms_to_serial(y, m, d, 0, 0, 0, date_1904));
-        }
+        if (1..=12).contains(&m) && (1..=date::days_in_month(y, m)).contains(&d) { return Some(date::ymdhms_to_serial(y, m, d, 0, 0, 0, date_1904)); }
     }
     if let Some((d, m, y)) = t.split_once('.').and_then(|(d, r)| r.split_once('.').map(|(m, y)| (d, m, y))) {
         let (d, m, y): (u8, u8, i32) = (d.parse().ok()?, m.parse().ok()?, y.parse().ok()?);
-        if (1..=12).contains(&m) && (1..=date::days_in_month(y, m)).contains(&d) {
-            return Some(date::ymdhms_to_serial(y, m, d, 0, 0, 0, date_1904));
-        }
+        if (1..=12).contains(&m) && (1..=date::days_in_month(y, m)).contains(&d) { return Some(date::ymdhms_to_serial(y, m, d, 0, 0, 0, date_1904)); }
     }
     None
 }
@@ -243,10 +247,7 @@ pub(crate) fn eval_date_fn(name: &str, args: &[EvalValue], date_1904: bool) -> E
             let Some(mut cur) = date::serial_to_unix_days(s, date_1904) else { return EvalValue::Error("#NUM!".into()); };
             let step = if delta >= 0 { 1 } else { -1 };
             let mut rem = delta.abs();
-            while rem > 0 {
-                cur += step;
-                if date::weekday_mon0(cur) < 5 && !holidays.contains(&cur) { rem -= 1; }
-            }
+            while rem > 0 { cur += step; if date::weekday_mon0(cur) < 5 && !holidays.contains(&cur) { rem -= 1; } }
             let serial = date::unix_days_to_serial(cur, date_1904);
             if serial < 0.0 { EvalValue::Error("#NUM!".into()) } else { EvalValue::Number(serial) }
         }
@@ -277,13 +278,7 @@ fn collect_numeric_series(args: &[EvalValue]) -> std::result::Result<Vec<f64>, E
         match a {
             EvalValue::Range(rows) => {
                 for r in rows {
-                    for c in r {
-                        match c {
-                            EvalValue::Number(n) => vals.push(*n),
-                            EvalValue::Error(_) => return Err(c.clone()),
-                            _ => {}
-                        }
-                    }
+                    for c in r { match c { EvalValue::Number(n) => vals.push(*n), EvalValue::Error(_) => return Err(c.clone()), _ => {} } }
                 }
             }
             EvalValue::Omitted => {}
@@ -293,8 +288,7 @@ fn collect_numeric_series(args: &[EvalValue]) -> std::result::Result<Vec<f64>, E
     Ok(vals)
 }
 
-fn solve_rate<F, D>(f: F, df: D, guess: f64) -> Option<f64>
-where F: Fn(f64) -> f64, D: Fn(f64) -> f64 {
+fn solve_rate<F, D>(f: F, df: D, guess: f64) -> Option<f64> where F: Fn(f64) -> f64, D: Fn(f64) -> f64 {
     let mut r = if guess > -0.999999 { guess } else { 0.1 };
     for _ in 0..100 {
         let y = f(r);
@@ -319,7 +313,10 @@ where F: Fn(f64) -> f64, D: Fn(f64) -> f64 {
                 let mid = 0.5 * (a + b);
                 let fm = f(mid);
                 if fm.abs() < 1e-11 || (b - a).abs() < 1e-12 { return Some(mid); }
-                if fa * fm < 0.0 { b = mid; } else { a = mid; fa = fm; }
+                if fa * fm < 0.0 { b = mid; } else {
+                    a = mid;
+                    fa = fm;
+                }
             }
             return Some(0.5 * (a + b));
         }
@@ -335,31 +332,24 @@ pub(crate) fn eval_financial(name: &str, args: &[EvalValue], date_1904: bool) ->
             let nper = match args[1].to_number() { Ok(v) => v, Err(e) => return e };
             let third = match opt_num(args, 2, 0.0) { Ok(v) => v, Err(e) => return e };
             let fourth = match opt_num(args, 3, 0.0) { Ok(v) => v, Err(e) => return e };
-            let pay_type = match opt_num(args, 4, 0.0) { Ok(v) => if v != 0.0 { 1.0 } else { 0.0 }, Err(e) => return e };
+            let pay_type = match opt_num(args, 4, 0.0) { Ok(v) => { if v != 0.0 { 1.0 } else { 0.0 } } Err(e) => return e };
             let res = match name {
                 "PMT" => {
                     let (pv, fv) = (third, fourth);
                     if rate == 0.0 {
                         if nper == 0.0 { return EvalValue::Error("#DIV/0!".into()); }
                         -(pv + fv) / nper
-                    } else {
-                        let factor = (1.0 + rate).powf(nper);
-                        -(pv * factor + fv) * rate / ((1.0 + rate * pay_type) * (factor - 1.0))
-                    }
+                    } else { let factor = (1.0 + rate).powf(nper); -(pv * factor + fv) * rate / ((1.0 + rate * pay_type) * (factor - 1.0)) }
                 }
                 "PV" => {
                     let (pmt, fv) = (third, fourth);
-                    if rate == 0.0 { -(fv + pmt * nper) } else {
-                        let factor = (1.0 + rate).powf(nper);
-                        -(fv + pmt * (1.0 + rate * pay_type) * (factor - 1.0) / rate) / factor
-                    }
+                    if rate == 0.0 { -(fv + pmt * nper) }
+                    else { let factor = (1.0 + rate).powf(nper); -(fv + pmt * (1.0 + rate * pay_type) * (factor - 1.0) / rate) / factor }
                 }
                 _ => {
                     let (pmt, pv) = (third, fourth);
-                    if rate == 0.0 { -(pv + pmt * nper) } else {
-                        let factor = (1.0 + rate).powf(nper);
-                        -(pv * factor + pmt * (1.0 + rate * pay_type) * (factor - 1.0) / rate)
-                    }
+                    if rate == 0.0 { -(pv + pmt * nper) }
+                    else { let factor = (1.0 + rate).powf(nper); -(pv * factor + pmt * (1.0 + rate * pay_type) * (factor - 1.0) / rate) }
                 }
             };
             num_or_err(res)
@@ -385,9 +375,7 @@ pub(crate) fn eval_financial(name: &str, args: &[EvalValue], date_1904: bool) ->
         }
         "XNPV" | "XIRR" => {
             let is_xnpv = name == "XNPV";
-            if (is_xnpv && args.len() != 3) || (!is_xnpv && (args.len() < 2 || args.len() > 3)) {
-                return EvalValue::Error("#VALUE!".into());
-            }
+            if (is_xnpv && args.len() != 3) || (!is_xnpv && (args.len() < 2 || args.len() > 3)) { return EvalValue::Error("#VALUE!".into()); }
             let (v_idx, d_idx) = if is_xnpv { (1, 2) } else { (0, 1) };
             let mut v_flat = Vec::new();
             let mut d_flat = Vec::new();
@@ -441,9 +429,7 @@ pub(crate) fn matches_criteria(val: &EvalValue, criteria: &EvalValue) -> bool {
                 return matches!(eval_binary(op, val.clone(), rhs), EvalValue::Bool(true));
             }
         }
-        if has_wildcard(trimmed) {
-            return matches!(val, EvalValue::Text(t) if matches_wildcard(t, trimmed));
-        }
+        if has_wildcard(trimmed) { return matches!(val, EvalValue::Text(t) if matches_wildcard(t, trimmed)); }
     }
     compare_excel(val, criteria) == 0
 }
@@ -458,14 +444,8 @@ pub(crate) fn eval_conditional_agg(name: &str, args: &[EvalValue]) -> EvalValue 
             let tgt = match args.get(2) { None | Some(EvalValue::Omitted) => &args[0], Some(v) => v };
             (if name == "SUMIF" { CondAgg::Sum } else { CondAgg::Average }, Some(tgt), &args[0..2])
         }
-        "COUNTIF" => {
-            if args.len() != 2 { return EvalValue::Error("#VALUE!".into()); }
-            (CondAgg::Count, None, &args[0..2])
-        }
-        "COUNTIFS" => {
-            if args.len() < 2 || args.len() % 2 != 0 { return EvalValue::Error("#VALUE!".into()); }
-            (CondAgg::Count, None, args)
-        }
+        "COUNTIF" => { if args.len() != 2 { return EvalValue::Error("#VALUE!".into()); } (CondAgg::Count, None, &args[0..2]) }
+        "COUNTIFS" => { if args.len() < 2 || args.len() % 2 != 0 { return EvalValue::Error("#VALUE!".into()); } (CondAgg::Count, None, args) }
         "SUMIFS" | "AVERAGEIFS" | "MINIFS" | "MAXIFS" => {
             if args.len() < 3 || args.len() % 2 == 0 { return EvalValue::Error("#VALUE!".into()); }
             let kind = match name { "SUMIFS" => CondAgg::Sum, "AVERAGEIFS" => CondAgg::Average, "MINIFS" => CondAgg::Min, _ => CondAgg::Max };
@@ -474,7 +454,11 @@ pub(crate) fn eval_conditional_agg(name: &str, args: &[EvalValue]) -> EvalValue 
         _ => unreachable!(),
     };
 
-    let target_vals = target_arg.map(|t| { let mut v = Vec::new(); t.flatten_scalars(&mut v); v });
+    let target_vals = target_arg.map(|t| {
+        let mut v = Vec::new();
+        t.flatten_scalars(&mut v);
+        v
+    });
     let mut expected_len = target_vals.as_ref().map(Vec::len);
     let mut pairs = Vec::with_capacity(pair_args.len() / 2);
     for chunk in pair_args.chunks(2) {
@@ -502,10 +486,9 @@ pub(crate) fn eval_conditional_agg(name: &str, args: &[EvalValue]) -> EvalValue 
         }
     }
     match agg {
-        CondAgg::Sum => EvalValue::Number(sum),
-        CondAgg::Count => EvalValue::Number(count as f64),
-        CondAgg::Average => if count == 0 { EvalValue::Error("#DIV/0!".into()) } else { EvalValue::Number(sum / count as f64) },
-        CondAgg::Min | CondAgg::Max => EvalValue::Number(ext.unwrap_or(0.0)),
+        CondAgg::Sum => EvalValue::Number(sum), CondAgg::Count => EvalValue::Number(count as f64),
+        CondAgg::Average => { if count == 0 { EvalValue::Error("#DIV/0!".into()) } else { EvalValue::Number(sum / count as f64) } }
+        CondAgg::Min | CondAgg::Max => EvalValue::Number(ext.unwrap_or(0.0))
     }
 }
 
@@ -515,9 +498,7 @@ pub(crate) fn eval_conditional_agg(name: &str, args: &[EvalValue]) -> EvalValue 
 
 fn find_match(vals: &[EvalValue], needle: &EvalValue, match_mode: i32, search_mode: i32) -> std::result::Result<Option<usize>, EvalValue> {
     let eq = |v: &EvalValue| -> bool {
-        if match_mode == 2 {
-            if let (EvalValue::Text(t), EvalValue::Text(p)) = (v, needle) { return matches_wildcard(t, p); }
-        }
+        if match_mode == 2 { if let (EvalValue::Text(t), EvalValue::Text(p)) = (v, needle) { return matches_wildcard(t, p); } }
         compare_excel(v, needle) == 0
     };
     if matches!(search_mode, 2 | -2) {
@@ -530,18 +511,13 @@ fn find_match(vals: &[EvalValue], needle: &EvalValue, match_mode: i32, search_mo
             if (asc && c < 0) || (!asc && c > 0) { lo = mid + 1; } else { hi = mid; }
         }
         return Ok(match (match_mode, asc) {
-            (0, _) => None,
-            (-1, true) => lo.checked_sub(1),
-            (1, true) => if lo < vals.len() { Some(lo) } else { None },
-            (-1, false) => if lo < vals.len() { Some(lo) } else { None },
-            (1, false) => lo.checked_sub(1),
-            _ => return Err(EvalValue::Error("#VALUE!".into())),
+            (0, _) => None, (-1, true) => lo.checked_sub(1), (1, true) => { if lo < vals.len() { Some(lo) } else { None } }
+            (-1, false) => { if lo < vals.len() { Some(lo) } else { None } } (1, false) => lo.checked_sub(1),
+            _ => return Err(EvalValue::Error("#VALUE!".into()))
         });
     }
     let indices: Vec<usize> = match search_mode {
-        1 => (0..vals.len()).collect(),
-        -1 => (0..vals.len()).rev().collect(),
-        _ => return Err(EvalValue::Error("#VALUE!".into())),
+        1 => (0..vals.len()).collect(), -1 => (0..vals.len()).rev().collect(), _ => return Err(EvalValue::Error("#VALUE!".into()))
     };
     match match_mode {
         0 | 2 => Ok(indices.into_iter().find(|&i| eq(&vals[i]))),
@@ -553,8 +529,7 @@ fn find_match(vals: &[EvalValue], needle: &EvalValue, match_mode: i32, search_mo
                 let ok = if match_mode == -1 { c < 0 } else { c > 0 };
                 if !ok { continue; }
                 let better = match best {
-                    None => true,
-                    Some(b) => { let cb = compare_excel(&vals[i], &vals[b]); if match_mode == -1 { cb > 0 } else { cb < 0 } }
+                    None => true, Some(b) => { let cb = compare_excel(&vals[i], &vals[b]); if match_mode == -1 { cb > 0 } else { cb < 0 } }
                 };
                 if better { best = Some(i); }
             }
@@ -574,9 +549,7 @@ pub(crate) fn eval_lookup(name: &str, args: &[EvalValue]) -> EvalValue {
             let mm = match opt_num(args, 2, 0.0) { Ok(v) => v.trunc() as i32, Err(e) => return e };
             let sm = match opt_num(args, 3, 1.0) { Ok(v) => v.trunc() as i32, Err(e) => return e };
             match find_match(&vals, &needle, mm, sm) {
-                Ok(Some(i)) => EvalValue::Number((i + 1) as f64),
-                Ok(None) => EvalValue::Error("#N/A".into()),
-                Err(e) => e,
+                Ok(Some(i)) => EvalValue::Number((i + 1) as f64), Ok(None) => EvalValue::Error("#N/A".into()), Err(e) => e
             }
         }
         "MATCH" => {
@@ -587,43 +560,35 @@ pub(crate) fn eval_lookup(name: &str, args: &[EvalValue]) -> EvalValue {
             let mt = match opt_num(args, 2, 1.0) { Ok(v) => v.trunc() as i32, Err(e) => return e };
             let (mm, sm) = match mt { 0 => (2, 1), 1 => (-1, 2), -1 => (1, -2), _ => return EvalValue::Error("#VALUE!".into()) };
             match find_match(&vals, &needle, mm, sm) {
-                Ok(Some(i)) => EvalValue::Number((i + 1) as f64),
-                Ok(None) => EvalValue::Error("#N/A".into()),
-                Err(e) => e,
+                Ok(Some(i)) => EvalValue::Number((i + 1) as f64), Ok(None) => EvalValue::Error("#N/A".into()), Err(e) => e
             }
         }
         "VLOOKUP" => {
             if args.len() < 3 || args.len() > 4 { return EvalValue::Error("#VALUE!".into()); }
             let needle = args[0].as_scalar();
             let EvalValue::Range(ref rows) = args[1] else { return EvalValue::Error("#VALUE!".into()); };
-            let col_idx = match args[2].to_number() { Ok(v) if v >= 1.0 => v.trunc() as usize, Ok(_) => return EvalValue::Error("#VALUE!".into()), Err(e) => return e };
+            let col_idx = match args[2].to_number() {
+                Ok(v) if v >= 1.0 => v.trunc() as usize, Ok(_) => return EvalValue::Error("#VALUE!".into()), Err(e) => return e
+            };
             let approx = match opt_bool(args, 3, true) { Ok(b) => b, Err(e) => return e };
             let first_col: Vec<EvalValue> = rows.iter().map(|r| r.first().cloned().unwrap_or(EvalValue::Empty)).collect();
             let (mm, sm) = if approx { (-1, 2) } else { (2, 1) };
             match find_match(&first_col, &needle, mm, sm) {
                 Ok(Some(i)) => rows[i].get(col_idx - 1).cloned().unwrap_or_else(|| EvalValue::Error("#REF!".into())),
-                Ok(None) => EvalValue::Error("#N/A".into()),
-                Err(e) => e,
+                Ok(None) => EvalValue::Error("#N/A".into()), Err(e) => e
             }
         }
         "XLOOKUP" => {
             if args.len() < 3 || args.len() > 6 { return EvalValue::Error("#VALUE!".into()); }
             let needle = args[0].as_scalar();
-            let (lookup_rows, lookup_cols) = match &args[1] {
-                EvalValue::Range(g) => (g.len(), g.first().map_or(0, Vec::len)),
-                _ => (1, 1),
-            };
+            let (lookup_rows, lookup_cols) = match &args[1] { EvalValue::Range(g) => (g.len(), g.first().map_or(0, Vec::len)), _ => (1, 1) };
             let is_horizontal = lookup_rows == 1 && lookup_cols > 1;
             let mut lvals = Vec::new();
             args[1].flatten_scalars(&mut lvals);
             let if_not_found = match args.get(3) { None | Some(EvalValue::Omitted) => EvalValue::Error("#N/A".into()), Some(v) => v.clone() };
             let mm = match opt_num(args, 4, 0.0) { Ok(v) => v.trunc() as i32, Err(e) => return e };
             let sm = match opt_num(args, 5, 1.0) { Ok(v) => v.trunc() as i32, Err(e) => return e };
-            let idx = match find_match(&lvals, &needle, mm, sm) {
-                Ok(Some(i)) => i,
-                Ok(None) => return if_not_found,
-                Err(e) => return e,
-            };
+            let idx = match find_match(&lvals, &needle, mm, sm) { Ok(Some(i)) => i, Ok(None) => return if_not_found, Err(e) => return e };
             match &args[2] {
                 EvalValue::Range(ret) => {
                     if is_horizontal {
@@ -635,18 +600,20 @@ pub(crate) fn eval_lookup(name: &str, args: &[EvalValue]) -> EvalValue {
                         if ret[idx].len() == 1 { ret[idx][0].clone() } else { EvalValue::Range(vec![ret[idx].clone()]) }
                     }
                 }
-                other => if lvals.len() == 1 { other.clone() } else { EvalValue::Error("#VALUE!".into()) },
+                other => { if lvals.len() == 1 { other.clone() } else { EvalValue::Error("#VALUE!".into()) } }
             }
         }
         "INDEX" => {
             if args.len() < 2 || args.len() > 3 { return EvalValue::Error("#VALUE!".into()); }
             let EvalValue::Range(ref grid) = args[0] else { return EvalValue::Error("#VALUE!".into()); };
-            let r = match opt_num(args, 1, 0.0) { Ok(v) if v >= 0.0 => v.trunc() as usize, Ok(_) => return EvalValue::Error("#VALUE!".into()), Err(e) => return e };
-            let c = match opt_num(args, 2, 0.0) { Ok(v) if v >= 0.0 => v.trunc() as usize, Ok(_) => return EvalValue::Error("#VALUE!".into()), Err(e) => return e };
+            let r = match opt_num(args, 1, 0.0) {
+                Ok(v) if v >= 0.0 => v.trunc() as usize, Ok(_) => return EvalValue::Error("#VALUE!".into()), Err(e) => return e
+            };
+            let c = match opt_num(args, 2, 0.0) {
+                Ok(v) if v >= 0.0 => v.trunc() as usize, Ok(_) => return EvalValue::Error("#VALUE!".into()), Err(e) => return e
+            };
             let (nr, nc) = (grid.len(), grid.first().map_or(0, Vec::len));
-            if args.len() == 2 && nr == 1 && r > 0 {
-                return grid[0].get(r - 1).cloned().unwrap_or_else(|| EvalValue::Error("#REF!".into()));
-            }
+            if args.len() == 2 && nr == 1 && r > 0 { return grid[0].get(r - 1).cloned().unwrap_or_else(|| EvalValue::Error("#REF!".into())); }
             if r == 0 && c == 0 { return EvalValue::Range(grid.clone()); }
             if r == 0 {
                 if c > nc { return EvalValue::Error("#REF!".into()); }
@@ -667,9 +634,7 @@ pub(crate) fn eval_lookup(name: &str, args: &[EvalValue]) -> EvalValue {
 // Dynamic Array Functions (FILTER, SORT, UNIQUE)
 // ---------------------------------------------------------------------------
 
-fn to_grid(v: &EvalValue) -> Vec<Vec<EvalValue>> {
-    match v { EvalValue::Range(g) => g.clone(), other => vec![vec![other.clone()]] }
-}
+fn to_grid(v: &EvalValue) -> Vec<Vec<EvalValue>> { match v { EvalValue::Range(g) => g.clone(), other => vec![vec![other.clone()]] } }
 
 fn transpose(g: &[Vec<EvalValue>]) -> Vec<Vec<EvalValue>> {
     let nc = g.first().map_or(0, Vec::len);
@@ -692,9 +657,7 @@ pub(crate) fn eval_dynamic_array(name: &str, args: &[EvalValue]) -> EvalValue {
                 rows
             } else if ir == 1 && ic == nc {
                 let mut keep = Vec::new();
-                for (c, flag) in inc[0].iter().enumerate() {
-                    match flag.to_bool() { Ok(true) => keep.push(c), Ok(false) => {} Err(e) => return e }
-                }
+                for (c, flag) in inc[0].iter().enumerate() { match flag.to_bool() { Ok(true) => keep.push(c), Ok(false) => {} Err(e) => return e } }
                 if keep.is_empty() { Vec::new() } else { grid.iter().map(|r| keep.iter().map(|&c| r[c].clone()).collect()).collect() }
             } else { return EvalValue::Error("#VALUE!".into()); };
             if out.is_empty() {
@@ -710,10 +673,7 @@ pub(crate) fn eval_dynamic_array(name: &str, args: &[EvalValue]) -> EvalValue {
             let mut work = if by_col { transpose(&grid) } else { grid };
             let key_len = work.first().map_or(0, Vec::len);
             if idx > key_len { return EvalValue::Error("#VALUE!".into()); }
-            work.sort_by(|a, b| {
-                let c = compare_excel(&a[idx - 1], &b[idx - 1]);
-                (c * order).cmp(&0)
-            });
+            work.sort_by(|a, b| { let c = compare_excel(&a[idx - 1], &b[idx - 1]); (c * order).cmp(&0) });
             EvalValue::Range(if by_col { transpose(&work) } else { work })
         }
         "UNIQUE" => {
@@ -727,9 +687,7 @@ pub(crate) fn eval_dynamic_array(name: &str, args: &[EvalValue]) -> EvalValue {
             for (i, row) in work.iter().enumerate() {
                 if exactly_once {
                     if work.iter().filter(|other| rows_eq(row, other)).count() == 1 { out.push(row.clone()); }
-                } else if !work[..i].iter().any(|prev| rows_eq(row, prev)) {
-                    out.push(row.clone());
-                }
+                } else if !work[..i].iter().any(|prev| rows_eq(row, prev)) { out.push(row.clone()); }
             }
             if out.is_empty() { return EvalValue::Error("#CALC!".into()); }
             EvalValue::Range(if by_col { transpose(&out) } else { out })
@@ -781,7 +739,15 @@ fn format_date_text(serial: f64, fmt: &str, date_1904: bool) -> Option<String> {
     let (mut i, mut seen_h) = (0usize, false);
     while i < chars.len() {
         let ch = chars[i];
-        if ch == '"' { i += 1; while i < chars.len() && chars[i] != '"' { out.push(chars[i]); i += 1; } i += 1; continue; }
+        if ch == '"' {
+            i += 1;
+            while i < chars.len() && chars[i] != '"' {
+                out.push(chars[i]);
+                i += 1;
+            }
+            i += 1;
+            continue;
+        }
         let lo = ch.to_ascii_lowercase();
         if matches!(lo, 'y' | 'm' | 'd' | 'h' | 's') {
             let start = i;
@@ -790,17 +756,26 @@ fn format_date_text(serial: f64, fmt: &str, date_1904: bool) -> Option<String> {
             match lo {
                 'y' => out.push_str(&if n <= 2 { format!("{:02}", y % 100) } else { format!("{y:04}") }),
                 'd' => out.push_str(&match n { 1 => format!("{d}"), 2 => format!("{d:02}"), 3 => days[wd][..3].into(), _ => days[wd].into() }),
-                'h' => { seen_h = true; out.push_str(&if n >= 2 { format!("{hh:02}") } else { format!("{hh}") }); }
+                'h' => {
+                    seen_h = true;
+                    out.push_str(&if n >= 2 { format!("{hh:02}") } else { format!("{hh}") });
+                }
                 's' => out.push_str(&if n >= 2 { format!("{ss:02}") } else { format!("{ss}") }),
                 'm' => {
                     let is_min = seen_h || chars[i..].iter().take_while(|c| !c.is_alphabetic()).count() < chars[i..].len()
-                        && chars[i..].iter().find(|c| c.is_alphabetic()).is_some_and(|c| c.eq_ignore_ascii_case(&'s'));
-                    if is_min { out.push_str(&if n >= 2 { format!("{mm:02}") } else { format!("{mm}") }); }
-                    else { out.push_str(&match n { 1 => format!("{m}"), 2 => format!("{m:02}"), 3 => months[(m - 1) as usize][..3].into(), _ => months[(m - 1) as usize].into() }); }
+                            && chars[i..].iter().find(|c| c.is_alphabetic()).is_some_and(|c| c.eq_ignore_ascii_case(&'s'));
+                    if is_min { out.push_str(&if n >= 2 { format!("{mm:02}") } else { format!("{mm}") }); } else {
+                        out.push_str(&match n {
+                            1 => format!("{m}"), 2 => format!("{m:02}"), 3 => months[(m - 1) as usize][..3].into(), _ => months[(m - 1) as usize].into()
+                        });
+                    }
                 }
                 _ => {}
             }
-        } else { out.push(ch); i += 1; }
+        } else {
+            out.push(ch);
+            i += 1;
+        }
     }
     Some(out)
 }
@@ -829,7 +804,11 @@ pub(crate) fn eval_text_fn(name: &str, args: &[EvalValue], date_1904: bool) -> E
                     while let Some(pos) = rest.find(&old) {
                         seen += 1;
                         out.push_str(&rest[..pos]);
-                        if seen == inst { out.push_str(&new); out.push_str(&rest[pos + old.len()..]); return EvalValue::Text(out); }
+                        if seen == inst {
+                            out.push_str(&new);
+                            out.push_str(&rest[pos + old.len()..]);
+                            return EvalValue::Text(out);
+                        }
                         out.push_str(&old);
                         rest = &rest[pos + old.len()..];
                     }
@@ -846,10 +825,7 @@ pub(crate) fn eval_text_fn(name: &str, args: &[EvalValue], date_1904: bool) -> E
             for a in &args[2..] {
                 let mut flat = Vec::new();
                 a.flatten_scalars(&mut flat);
-                for v in flat {
-                    let t = match v.to_text() { Ok(s) => s, Err(e) => return e };
-                    if !ignore_empty || !t.is_empty() { parts.push(t); }
-                }
+                for v in flat { let t = match v.to_text() { Ok(s) => s, Err(e) => return e }; if !ignore_empty || !t.is_empty() { parts.push(t); } }
             }
             EvalValue::Text(parts.join(&delim))
         }
@@ -873,7 +849,9 @@ pub(crate) fn eval_text_fn(name: &str, args: &[EvalValue], date_1904: bool) -> E
         "NUMBERVALUE" => {
             if args.is_empty() || args.len() > 3 { return EvalValue::Error("#VALUE!".into()); }
             let raw = match args[0].to_text() { Ok(v) => v, Err(e) => return e };
-            let dec_sep = match opt_text(args, 1, ".") { Ok(s) if !s.is_empty() => s.chars().next().unwrap(), Ok(_) => return EvalValue::Error("#VALUE!".into()), Err(e) => return e };
+            let dec_sep = match opt_text(args, 1, ".") {
+                Ok(s) if !s.is_empty() => s.chars().next().unwrap(), Ok(_) => return EvalValue::Error("#VALUE!".into()), Err(e) => return e
+            };
             let grp_sep = match opt_text(args, 2, if dec_sep == ',' { "." } else { "," }) {
                 Ok(s) if !s.is_empty() => s.chars().next().unwrap(), Ok(_) => return EvalValue::Error("#VALUE!".into()), Err(e) => return e
             };
@@ -881,16 +859,14 @@ pub(crate) fn eval_text_fn(name: &str, args: &[EvalValue], date_1904: bool) -> E
             let mut s: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
             if s.is_empty() { return EvalValue::Number(0.0); }
             let mut pcts = 0u32;
-            while s.ends_with('%') { s.pop(); pcts += 1; }
+            while s.ends_with('%') {
+                s.pop();
+                pcts += 1;
+            }
             if s.matches(dec_sep).count() > 1 { return EvalValue::Error("#VALUE!".into()); }
-            if let Some(di) = s.find(dec_sep) {
-                if s[di + dec_sep.len_utf8()..].contains(grp_sep) { return EvalValue::Error("#VALUE!".into()); }
-            }
+            if let Some(di) = s.find(dec_sep) { if s[di + dec_sep.len_utf8()..].contains(grp_sep) { return EvalValue::Error("#VALUE!".into()); } }
             let cleaned = s.replace(grp_sep, "").replace(dec_sep, ".");
-            match cleaned.parse::<f64>() {
-                Ok(n) => num_or_err(n / 100f64.powi(pcts as i32)),
-                Err(_) => EvalValue::Error("#VALUE!".into()),
-            }
+            match cleaned.parse::<f64>() { Ok(n) => num_or_err(n / 100f64.powi(pcts as i32)), Err(_) => EvalValue::Error("#VALUE!".into()) }
         }
         "TEXT" => {
             if args.len() != 2 { return EvalValue::Error("#VALUE!".into()); }
@@ -919,8 +895,11 @@ pub(crate) fn aggregate_values(func_num: i32, vals: &[EvalValue], ignore_errors:
     let mut non_empty = 0usize;
     for v in vals {
         match v {
-            EvalValue::Error(_) => if !ignore_errors { return v.clone(); },
-            EvalValue::Number(n) => { nums.push(*n); non_empty += 1; }
+            EvalValue::Error(_) => { if !ignore_errors { return v.clone(); } }
+            EvalValue::Number(n) => {
+                nums.push(*n);
+                non_empty += 1;
+            }
             EvalValue::Empty | EvalValue::Omitted => {}
             _ => non_empty += 1,
         }
@@ -933,7 +912,7 @@ pub(crate) fn aggregate_values(func_num: i32, vals: &[EvalValue], ignore_errors:
         EvalValue::Number(nums.iter().map(|x| (x - m).powi(2)).sum::<f64>() / denom as f64)
     };
     match func_num {
-        1 => if nums.is_empty() { EvalValue::Error("#DIV/0!".into()) } else { EvalValue::Number(mean()) },
+        1 => { if nums.is_empty() { EvalValue::Error("#DIV/0!".into()) } else { EvalValue::Number(mean()) } }
         2 => EvalValue::Number(nums.len() as f64),
         3 => EvalValue::Number(non_empty as f64),
         4 => EvalValue::Number(nums.iter().copied().reduce(f64::max).unwrap_or(0.0)),

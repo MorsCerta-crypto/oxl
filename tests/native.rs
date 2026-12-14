@@ -529,7 +529,6 @@ fn classifies_custom_date_formats() {
     assert_eq!(classify_format_code(r#"0.00 "days""#), None);
 }
 
-
 fn num_val(wb: &Workbook, sheet: &str, a1: &str) -> f64 {
     match wb.get_cell(sheet, a1).unwrap().value { CellValue::Number(n) => n, other => panic!("{sheet}!{a1}: expected number, got {other:?}") }
 }
@@ -570,18 +569,14 @@ fn c1_rounding_dates_financial_lookup_conditional_arrays_and_text() {
     wb.set_cell_formula("Sheet1", "C2", "=PV(0.05/12, 360, C1)").unwrap();
     wb.set_cell_formula("Sheet1", "C3", "=FV(0.06, 10, -1000, -5000)").unwrap();
     wb.set_range("Sheet1", "D1:D4", vec![
-        vec![RangeCellInput::Value(CellValue::Number(-1000.0))],
-        vec![RangeCellInput::Value(CellValue::Number(300.0))],
-        vec![RangeCellInput::Value(CellValue::Number(420.0))],
-        vec![RangeCellInput::Value(CellValue::Number(680.0))],
+        vec![RangeCellInput::Value(CellValue::Number(-1000.0))], vec![RangeCellInput::Value(CellValue::Number(300.0))],
+        vec![RangeCellInput::Value(CellValue::Number(420.0))], vec![RangeCellInput::Value(CellValue::Number(680.0))],
     ]).unwrap();
     wb.set_cell_formula("Sheet1", "C4", "=NPV(0.1, D2:D4)+D1").unwrap();
     wb.set_cell_formula("Sheet1", "C5", "=IRR(D1:D4)").unwrap();
     wb.set_range("Sheet1", "E1:E4", vec![
-        vec![RangeCellInput::Formula("=DATE(2025,1,1)".into())],
-        vec![RangeCellInput::Formula("=DATE(2025,7,1)".into())],
-        vec![RangeCellInput::Formula("=DATE(2026,1,1)".into())],
-        vec![RangeCellInput::Formula("=DATE(2026,7,1)".into())],
+        vec![RangeCellInput::Formula("=DATE(2025,1,1)".into())], vec![RangeCellInput::Formula("=DATE(2025,7,1)".into())],
+        vec![RangeCellInput::Formula("=DATE(2026,1,1)".into())], vec![RangeCellInput::Formula("=DATE(2026,7,1)".into())],
     ]).unwrap();
     wb.set_cell_formula("Sheet1", "C6", "=XNPV(0.1, D1:D4, E1:E4)").unwrap();
     wb.set_cell_formula("Sheet1", "C7", "=XIRR(D1:D4, E1:E4)").unwrap();
@@ -589,11 +584,22 @@ fn c1_rounding_dates_financial_lookup_conditional_arrays_and_text() {
     // Lookup, omitted args, broadcasting, conditional aggs, dynamic arrays, text
     wb.add_sheet("Data").unwrap();
     wb.set_range("Data", "A1:C5", vec![
-        vec![RangeCellInput::Value(CellValue::Text("Land".into())), RangeCellInput::Value(CellValue::Text("Code".into())), RangeCellInput::Value(CellValue::Text("Betrag".into()))],
-        vec![RangeCellInput::Value(CellValue::Text("DE".into())), RangeCellInput::Value(CellValue::Text("A-10".into())), RangeCellInput::Value(CellValue::Number(100.0))],
-        vec![RangeCellInput::Value(CellValue::Text("DE".into())), RangeCellInput::Value(CellValue::Text("A-20".into())), RangeCellInput::Value(CellValue::Number(250.0))],
-        vec![RangeCellInput::Value(CellValue::Text("AT".into())), RangeCellInput::Value(CellValue::Text("B-10".into())), RangeCellInput::Value(CellValue::Number(400.0))],
-        vec![RangeCellInput::Value(CellValue::Text("DE".into())), RangeCellInput::Value(CellValue::Text("A-30".into())), RangeCellInput::Value(CellValue::Number(50.0))],
+        vec![
+            RangeCellInput::Value(CellValue::Text("Land".into())), RangeCellInput::Value(CellValue::Text("Code".into())),
+            RangeCellInput::Value(CellValue::Text("Betrag".into())),
+        ], vec![
+            RangeCellInput::Value(CellValue::Text("DE".into())), RangeCellInput::Value(CellValue::Text("A-10".into())),
+            RangeCellInput::Value(CellValue::Number(100.0)),
+        ], vec![
+            RangeCellInput::Value(CellValue::Text("DE".into())), RangeCellInput::Value(CellValue::Text("A-20".into())),
+            RangeCellInput::Value(CellValue::Number(250.0)),
+        ], vec![
+            RangeCellInput::Value(CellValue::Text("AT".into())), RangeCellInput::Value(CellValue::Text("B-10".into())),
+            RangeCellInput::Value(CellValue::Number(400.0)),
+        ], vec![
+            RangeCellInput::Value(CellValue::Text("DE".into())), RangeCellInput::Value(CellValue::Text("A-30".into())),
+            RangeCellInput::Value(CellValue::Number(50.0)),
+        ],
     ]).unwrap();
     wb.set_cell_formula("Sheet1", "F1", r#"=SUMPRODUCT((Data!A2:A5="DE")*(Data!C2:C5))"#).unwrap();
     wb.set_cell_formula("Sheet1", "F2", r#"=AVERAGEIFS(Data!C2:C5, Data!A2:A5, "DE", Data!B2:B5, "A-*")"#).unwrap();
@@ -729,15 +735,13 @@ fn c2_audit_precedents_trace_and_enriched_compare() {
 fn c3_streaming_stats_columns_query_detect_tables_and_preview() {
     let wb = Workbook::new().unwrap();
     let mut rows = vec![vec![
-        RangeCellInput::Value(CellValue::Text("Land".into())),
-        RangeCellInput::Value(CellValue::Text("Kategorie".into())),
+        RangeCellInput::Value(CellValue::Text("Land".into())), RangeCellInput::Value(CellValue::Text("Kategorie".into())),
         RangeCellInput::Value(CellValue::Text("Betrag".into())),
     ]];
     for i in 1..=500 {
         if i == 250 {
             rows.push(vec![
-                RangeCellInput::Value(CellValue::Text("Land".into())),
-                RangeCellInput::Value(CellValue::Text("Kategorie".into())),
+                RangeCellInput::Value(CellValue::Text("Land".into())), RangeCellInput::Value(CellValue::Text("Kategorie".into())),
                 RangeCellInput::Value(CellValue::Text("Betrag".into())),
             ]);
         } else {
@@ -764,12 +768,10 @@ fn c3_streaming_stats_columns_query_detect_tables_and_preview() {
     assert_eq!(slice.rows.len(), 3);
     assert_eq!(slice.rows[0].refs, vec!["Sheet1!A10", "Sheet1!C10"]);
 
-    let q = clean.query_sheet("Sheet1", oxl::QueryOptions {
-        filters: vec![oxl::QueryFilter { column: "Land".into(), op: "=".into(), value: CellValue::Text("DE".into()) }],
-        group_by: vec!["Kategorie".into()],
-        aggs: vec![oxl::QueryAgg { column: "Betrag".into(), op: "sum".into(), alias: Some("total".into()) }],
-        ..Default::default()
-    }).unwrap();
+    let q = clean.query_sheet(
+            "Sheet1", oxl::QueryOptions { filters: vec![oxl::QueryFilter { column: "Land".into(), op: "=".into(), value: CellValue::Text("DE".into()) }],
+                group_by: vec!["Kategorie".into()], aggs: vec![oxl::QueryAgg { column: "Betrag".into(), op: "sum".into(), alias: Some("total".into()) }],
+                ..Default::default() }).unwrap();
     assert_eq!(q.columns, vec!["Kategorie", "total"]);
     assert_eq!(q.rows.len(), 2);
 

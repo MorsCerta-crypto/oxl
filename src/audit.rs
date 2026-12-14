@@ -1,22 +1,20 @@
 //! Formula dependency graph, cross-sheet tracing, and non-destructive workbook auditing.
 
-use crate::calc::{self, collect_expr_deps, parse_formula, EvalValue, Expr};
+use crate::calc::{self, EvalValue, Expr, collect_expr_deps, parse_formula};
 use crate::coord::CellRef;
 use crate::date;
 use crate::error::Result;
-use crate::workbook::{shift_a1_formula, CellValue, TableMeta, Workbook};
+use crate::workbook::{CellValue, TableMeta, Workbook, shift_a1_formula};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TraceNode {
-    pub sheet: String, pub cell_ref: String, pub value: Option<String>, pub formula: Option<String>,
-    pub precedents: Vec<TraceNode>, pub truncated: bool,
+    pub sheet: String, pub cell_ref: String, pub value: Option<String>, pub formula: Option<String>, pub precedents: Vec<TraceNode>, pub truncated: bool
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StaleMismatch {
-    pub sheet: String, pub cell_ref: String, pub formula: String,
-    pub cached: Option<String>, pub computed: Option<String>, pub delta: Option<f64>,
+    pub sheet: String, pub cell_ref: String, pub formula: String, pub cached: Option<String>, pub computed: Option<String>, pub delta: Option<f64>
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,40 +25,28 @@ pub struct ExternalLinkIssue { pub source: String, pub target: String }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsupportedImpact {
-    pub sheet: String, pub cell_ref: String, pub formula: String, pub reason: String, pub affected_dependents: Vec<(String, String)>,
+    pub sheet: String, pub cell_ref: String, pub formula: String, pub reason: String, pub affected_dependents: Vec<(String, String)>
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FormulaInconsistency {
-    pub sheet: String, pub cell_ref: String, pub formula: Option<String>, pub expected_formula: String, pub region: String,
-}
+pub struct FormulaInconsistency { pub sheet: String, pub cell_ref: String, pub formula: Option<String>, pub expected_formula: String, pub region: String }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SumCheckIssue { pub sheet: String, pub cell_ref: String, pub formula: String, pub kind: String, pub detail: String }
 
 #[derive(Debug, Clone, Default)]
 pub struct AuditReport {
-    pub stale_mismatches: Vec<StaleMismatch>,
-    pub missing_caches: Vec<AuditCell>,
-    pub error_values: Vec<AuditCell>,
-    pub external_links: Vec<ExternalLinkIssue>,
-    pub unresolved_refs: Vec<AuditCell>,
-    pub unsupported_impacts: Vec<UnsupportedImpact>,
-    pub formula_inconsistencies: Vec<FormulaInconsistency>,
-    pub sum_checks: Vec<SumCheckIssue>,
-    pub summary: String,
+    pub stale_mismatches: Vec<StaleMismatch>, pub missing_caches: Vec<AuditCell>, pub error_values: Vec<AuditCell>, pub external_links: Vec<ExternalLinkIssue>,
+    pub unresolved_refs: Vec<AuditCell>, pub unsupported_impacts: Vec<UnsupportedImpact>, pub formula_inconsistencies: Vec<FormulaInconsistency>,
+    pub sum_checks: Vec<SumCheckIssue>, pub summary: String
 }
 
 type CellKey = (String, CellRef);
 
 /// Bidirectional formula dependency graph shared across `precedents`, `dependents`, `trace`, `audit`, and `compare`.
 pub(crate) struct FormulaGraph {
-    pub formulas: BTreeMap<CellKey, String>,
-    pub asts: HashMap<CellKey, Expr>,
-    pub forward: HashMap<CellKey, BTreeSet<CellKey>>,
-    pub reverse: HashMap<CellKey, BTreeSet<CellKey>>,
-    pub external_refs: Vec<ExternalLinkIssue>,
-    pub unresolved_refs: Vec<AuditCell>,
+    pub formulas: BTreeMap<CellKey, String>, pub asts: HashMap<CellKey, Expr>, pub forward: HashMap<CellKey, BTreeSet<CellKey>>,
+    pub reverse: HashMap<CellKey, BTreeSet<CellKey>>, pub external_refs: Vec<ExternalLinkIssue>, pub unresolved_refs: Vec<AuditCell>
 }
 
 impl FormulaGraph {
@@ -68,10 +54,8 @@ impl FormulaGraph {
         let formula_cells = wb.collect_formula_cells()?;
         let tables = wb.tables()?;
         let sheet_set: HashSet<String> = wb.sheet_names().into_iter().collect();
-        let mut g = Self {
-            formulas: BTreeMap::new(), asts: HashMap::new(), forward: HashMap::new(), reverse: HashMap::new(),
-            external_refs: Vec::new(), unresolved_refs: Vec::new(),
-        };
+        let mut g = Self { formulas: BTreeMap::new(), asts: HashMap::new(), forward: HashMap::new(), reverse: HashMap::new(), external_refs: Vec::new(),
+            unresolved_refs: Vec::new() };
         for (sheet, coord, formula) in formula_cells {
             let key = (sheet.clone(), coord);
             g.formulas.insert(key.clone(), formula.clone());
@@ -90,15 +74,11 @@ impl FormulaGraph {
     }
 
     pub(crate) fn walk(&self, edges: &HashMap<CellKey, BTreeSet<CellKey>>, start: CellKey, recursive: bool) -> Vec<(String, String)> {
-        if !recursive {
-            return edges.get(&start).map(|s| s.iter().map(|(sh, c)| (sh.clone(), c.to_a1())).collect()).unwrap_or_default();
-        }
+        if !recursive { return edges.get(&start).map(|s| s.iter().map(|(sh, c)| (sh.clone(), c.to_a1())).collect()).unwrap_or_default(); }
         let mut visited: BTreeSet<CellKey> = BTreeSet::new();
         let mut stack = vec![start];
         while let Some(cur) = stack.pop() {
-            if let Some(nexts) = edges.get(&cur) {
-                for n in nexts { if visited.insert(n.clone()) { stack.push(n.clone()); } }
-            }
+            if let Some(nexts) = edges.get(&cur) { for n in nexts { if visited.insert(n.clone()) { stack.push(n.clone()); } } }
         }
         visited.into_iter().map(|(sh, c)| (sh, c.to_a1())).collect()
     }
@@ -111,9 +91,7 @@ impl FormulaGraph {
         let mut truncated = false;
         if let Some(pset) = preds {
             if !pset.is_empty() {
-                if depth >= max_depth || !path.insert(key.clone()) {
-                    truncated = true;
-                } else {
+                if depth >= max_depth || !path.insert(key.clone()) { truncated = true; } else {
                     for p in pset { children.push(self.trace_node(wb, p, depth + 1, max_depth, path)?); }
                     path.remove(key);
                 }
@@ -125,8 +103,7 @@ impl FormulaGraph {
 
 fn inspect_ast_links(
     wb: &Workbook, expr: &Expr, sheet: &str, coord: CellRef, formula: &str, sheet_set: &HashSet<String>, tables: &[TableMeta],
-    ext_out: &mut Vec<ExternalLinkIssue>, unres_out: &mut Vec<AuditCell>,
-) {
+    ext_out: &mut Vec<ExternalLinkIssue>, unres_out: &mut Vec<AuditCell>) {
     match expr {
         Expr::ExternalRef { book, sheet: sh, target } => {
             let tgt = match sh { Some(s) => format!("[{book}]{s}!{target}"), None => format!("[{book}]{target}") };
@@ -139,16 +116,20 @@ fn inspect_ast_links(
             unres_out.push(AuditCell { sheet: sheet.into(), cell_ref: coord.to_a1(), formula: Some(formula.into()), detail: format!("unknown sheet '{s}'") });
         }
         Expr::Name(name) if wb.resolve_defined_name(name, sheet).is_none() => {
-            unres_out.push(AuditCell { sheet: sheet.into(), cell_ref: coord.to_a1(), formula: Some(formula.into()), detail: format!("unresolved name '{name}'") });
+            unres_out.push(AuditCell { sheet: sheet.into(), cell_ref: coord.to_a1(), formula: Some(formula.into()), detail: format!("unresolved name '{name}'")
+            });
         }
         Expr::TableRef { table, column, .. } => {
             let meta = match table {
                 Some(n) => tables.iter().find(|t| t.name.eq_ignore_ascii_case(n) || t.display_name.eq_ignore_ascii_case(n)),
-                None => tables.iter().find(|t| t.sheet_name == sheet && coord.row >= t.first_data_row() && coord.row <= t.last_data_row()
-                    && coord.col >= t.range.start.col && coord.col <= t.range.end.col),
+                None => tables.iter().find(|t| {
+                    t.sheet_name == sheet && coord.row >= t.first_data_row() && coord.row <= t.last_data_row() && coord.col >= t.range.start.col
+                        && coord.col <= t.range.end.col
+                }),
             };
             if meta.is_none() || meta.is_some_and(|m| m.col_index(column).is_err()) {
-                unres_out.push(AuditCell { sheet: sheet.into(), cell_ref: coord.to_a1(), formula: Some(formula.into()), detail: format!("unresolved table column '{column}'") });
+                unres_out.push(AuditCell { sheet: sheet.into(), cell_ref: coord.to_a1(), formula: Some(formula.into()),
+                    detail: format!("unresolved table column '{column}'") });
             }
         }
         Expr::Unary { expr, .. } => inspect_ast_links(wb, expr, sheet, coord, formula, sheet_set, tables, ext_out, unres_out),
@@ -163,10 +144,9 @@ fn inspect_ast_links(
 
 fn cell_as_number(val: &CellValue, date_1904: bool) -> Option<f64> {
     match val {
-        CellValue::Number(n) => Some(*n),
-        CellValue::Date { year, month, day } => Some(date::ymdhms_to_serial(*year, *month, *day, 0, 0, 0, date_1904)),
+        CellValue::Number(n) => Some(*n), CellValue::Date { year, month, day } => Some(date::ymdhms_to_serial(*year, *month, *day, 0, 0, 0, date_1904)),
         CellValue::DateTime { year, month, day, hour, minute, second } => Some(date::ymdhms_to_serial(*year, *month, *day, *hour, *minute, *second, date_1904)),
-        _ => None,
+        _ => None
     }
 }
 
@@ -212,9 +192,13 @@ fn detect_formula_inconsistencies(wb: &Workbook, graph: &FormulaGraph) -> Result
                                     let info = wb.get_cell_by_ref(&sheet, CellRef { row: r, col })?;
                                     if matches!(info.value, CellValue::Text(_)) { continue; }
                                 }
-                                if r == *run.last().unwrap() && f.as_deref().is_some_and(|s| { let u = s.to_ascii_uppercase(); u.contains("SUM(") || u.contains("SUBTOTAL(") }) { continue; }
+                                if r == *run.last().unwrap() && f.as_deref().is_some_and(|s| {
+                                    let u = s.to_ascii_uppercase();
+                                    u.contains("SUM(") || u.contains("SUBTOTAL(")
+                                }) { continue; }
                                 let expected = shift_a1_formula(dominant, r as i64 - r0 as i64, 0);
-                                out.push(FormulaInconsistency { sheet: sheet.clone(), cell_ref: CellRef { row: r, col }.to_a1(), formula: f, expected_formula: expected, region: region.clone() });
+                                out.push(FormulaInconsistency { sheet: sheet.clone(), cell_ref: CellRef { row: r, col }.to_a1(), formula: f,
+                                    expected_formula: expected, region: region.clone() });
                             }
                         }
                     }
@@ -235,10 +219,7 @@ fn collect_sum_checks(wb: &Workbook, graph: &FormulaGraph) -> Result<Vec<SumChec
     Ok(out)
 }
 
-fn is_sum_like_formula(f: &str) -> bool {
-    let u = f.to_ascii_uppercase();
-    u.contains("SUM(") || u.contains("SUBTOTAL(")
-}
+fn is_sum_like_formula(f: &str) -> bool { let u = f.to_ascii_uppercase(); u.contains("SUM(") || u.contains("SUBTOTAL(") }
 
 fn check_sum_expr(wb: &Workbook, graph: &FormulaGraph, expr: &Expr, sheet: &str, coord: CellRef, formula: &str, out: &mut Vec<SumCheckIssue>) -> Result<()> {
     match expr {
@@ -254,7 +235,8 @@ fn check_sum_expr(wb: &Workbook, graph: &FormulaGraph, expr: &Expr, sheet: &str,
                                 if let Some(sub_f) = graph.formulas.get(&k) {
                                     if is_sum_like_formula(sub_f) {
                                         out.push(SumCheckIssue { sheet: sheet.into(), cell_ref: coord.to_a1(), formula: formula.into(),
-                                            kind: "double_counted_subtotal".into(), detail: format!("range {} includes subtotal cell {} ({sub_f})", range.to_a1(), k.1.to_a1()) });
+                                            kind: "double_counted_subtotal".into(),
+                                            detail: format!("range {} includes subtotal cell {} ({sub_f})", range.to_a1(), k.1.to_a1()) });
                                     }
                                 }
                             }
@@ -274,7 +256,8 @@ fn check_sum_expr(wb: &Workbook, graph: &FormulaGraph, expr: &Expr, sheet: &str,
                             if let Ok(info) = wb.get_cell_by_ref(s, nb) {
                                 if matches!(info.value, CellValue::Number(_)) {
                                     out.push(SumCheckIssue { sheet: sheet.into(), cell_ref: coord.to_a1(), formula: formula.into(),
-                                        kind: "omitted_adjacent".into(), detail: format!("adjacent numeric cell {} is outside SUM range {}", nb.to_a1(), range.to_a1()) });
+                                        kind: "omitted_adjacent".into(),
+                                        detail: format!("adjacent numeric cell {} is outside SUM range {}", nb.to_a1(), range.to_a1()) });
                                 }
                             }
                         }
@@ -358,23 +341,23 @@ impl Workbook {
             let info = self.get_cell_by_ref(sheet, *coord)?;
             let computed = snap.values.get(&(sheet.clone(), *coord));
             if info.cached.is_none() {
-                report.missing_caches.push(AuditCell { sheet: sheet.clone(), cell_ref: coord.to_a1(), formula: Some(formula.clone()), detail: "missing cached <v> value".into() });
+                report.missing_caches.push(AuditCell { sheet: sheet.clone(), cell_ref: coord.to_a1(), formula: Some(formula.clone()),
+                    detail: "missing cached <v> value".into() });
             }
             if let Some(EvalValue::Error(err)) = computed {
                 if seen_errors.insert((sheet.clone(), *coord)) {
                     report.error_values.push(AuditCell { sheet: sheet.clone(), cell_ref: coord.to_a1(), formula: Some(formula.clone()), detail: err.clone() });
                 }
                 if matches!(err.as_str(), "#REF!" | "#NAME?") && !report.unresolved_refs.iter().any(|u| u.sheet == *sheet && u.cell_ref == coord.to_a1()) {
-                    report.unresolved_refs.push(AuditCell { sheet: sheet.clone(), cell_ref: coord.to_a1(), formula: Some(formula.clone()), detail: err.clone() });
+                    report.unresolved_refs.push(AuditCell { sheet: sheet.clone(), cell_ref: coord.to_a1(), formula: Some(formula.clone()), detail: err.clone()
+                    });
                 }
             }
             if let (Some(cached_val), Some(comp_val)) = (&info.cached, computed.and_then(EvalValue::to_cell_value)) {
                 let (ok, delta) = values_match(cached_val, &comp_val, date_1904);
                 if !ok {
-                    report.stale_mismatches.push(StaleMismatch {
-                        sheet: sheet.clone(), cell_ref: coord.to_a1(), formula: formula.clone(),
-                        cached: cached_val.as_display_string(), computed: comp_val.as_display_string(), delta,
-                    });
+                    report.stale_mismatches.push(StaleMismatch { sheet: sheet.clone(), cell_ref: coord.to_a1(), formula: formula.clone(),
+                        cached: cached_val.as_display_string(), computed: comp_val.as_display_string(), delta });
                 }
             }
         }
@@ -386,7 +369,8 @@ impl Workbook {
             if inherited { continue; }
             let affected = graph.walk(&graph.reverse, key.clone(), true);
             let formula = graph.formulas.get(&key).cloned().unwrap_or_default();
-            report.unsupported_impacts.push(UnsupportedImpact { sheet: sheet.clone(), cell_ref: coord.to_a1(), formula, reason: reason.clone(), affected_dependents: affected });
+            report.unsupported_impacts.push(UnsupportedImpact { sheet: sheet.clone(), cell_ref: coord.to_a1(), formula, reason: reason.clone(),
+                affected_dependents: affected });
         }
 
         report.formula_inconsistencies = detect_formula_inconsistencies(self, &graph)?;
@@ -394,13 +378,10 @@ impl Workbook {
 
         let mut parts = Vec::new();
         for (label, n) in [
-            ("stale", report.stale_mismatches.len()), ("missing_cache", report.missing_caches.len()),
-            ("errors", report.error_values.len()), ("external_links", report.external_links.len()),
-            ("unresolved", report.unresolved_refs.len()), ("unsupported", report.unsupported_impacts.len()),
+            ("stale", report.stale_mismatches.len()), ("missing_cache", report.missing_caches.len()), ("errors", report.error_values.len()),
+            ("external_links", report.external_links.len()), ("unresolved", report.unresolved_refs.len()), ("unsupported", report.unsupported_impacts.len()),
             ("inconsistencies", report.formula_inconsistencies.len()), ("sum_checks", report.sum_checks.len()),
-        ] {
-            if n > 0 { parts.push(format!("{n} {label}")); }
-        }
+        ] { if n > 0 { parts.push(format!("{n} {label}")); } }
         report.summary = if parts.is_empty() { "No audit issues".into() } else { parts.join(", ") };
         Ok(report)
     }

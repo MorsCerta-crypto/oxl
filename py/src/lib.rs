@@ -202,8 +202,12 @@ impl PyWorkbook {
         let stale = PyList::empty(py);
         for s in &rep.stale_mismatches {
             let sd = PyDict::new(py);
-            sd.set_item("sheet", &s.sheet)?; sd.set_item("ref", &s.cell_ref)?; sd.set_item("formula", &s.formula)?;
-            sd.set_item("cached", &s.cached)?; sd.set_item("computed", &s.computed)?; sd.set_item("delta", s.delta)?;
+            sd.set_item("sheet", &s.sheet)?;
+            sd.set_item("ref", &s.cell_ref)?;
+            sd.set_item("formula", &s.formula)?;
+            sd.set_item("cached", &s.cached)?;
+            sd.set_item("computed", &s.computed)?;
+            sd.set_item("delta", s.delta)?;
             stale.append(sd)?;
         }
         d.set_item("stale_mismatches", stale)?;
@@ -212,7 +216,8 @@ impl PyWorkbook {
         let ext = PyList::empty(py);
         for e in &rep.external_links {
             let ed = PyDict::new(py);
-            ed.set_item("source", &e.source)?; ed.set_item("target", &e.target)?;
+            ed.set_item("source", &e.source)?;
+            ed.set_item("target", &e.target)?;
             ext.append(ed)?;
         }
         d.set_item("external_links", ext)?;
@@ -220,24 +225,33 @@ impl PyWorkbook {
         let unsup = PyList::empty(py);
         for u in &rep.unsupported_impacts {
             let ud = PyDict::new(py);
-            ud.set_item("sheet", &u.sheet)?; ud.set_item("ref", &u.cell_ref)?; ud.set_item("formula", &u.formula)?;
-            ud.set_item("reason", &u.reason)?; ud.set_item("affected_dependents", &u.affected_dependents)?;
+            ud.set_item("sheet", &u.sheet)?;
+            ud.set_item("ref", &u.cell_ref)?;
+            ud.set_item("formula", &u.formula)?;
+            ud.set_item("reason", &u.reason)?;
+            ud.set_item("affected_dependents", &u.affected_dependents)?;
             unsup.append(ud)?;
         }
         d.set_item("unsupported_impacts", unsup)?;
         let inc = PyList::empty(py);
         for f in &rep.formula_inconsistencies {
             let fd = PyDict::new(py);
-            fd.set_item("sheet", &f.sheet)?; fd.set_item("ref", &f.cell_ref)?; fd.set_item("formula", &f.formula)?;
-            fd.set_item("expected_formula", &f.expected_formula)?; fd.set_item("region", &f.region)?;
+            fd.set_item("sheet", &f.sheet)?;
+            fd.set_item("ref", &f.cell_ref)?;
+            fd.set_item("formula", &f.formula)?;
+            fd.set_item("expected_formula", &f.expected_formula)?;
+            fd.set_item("region", &f.region)?;
             inc.append(fd)?;
         }
         d.set_item("formula_inconsistencies", inc)?;
         let sums = PyList::empty(py);
         for sc in &rep.sum_checks {
             let sd = PyDict::new(py);
-            sd.set_item("sheet", &sc.sheet)?; sd.set_item("ref", &sc.cell_ref)?; sd.set_item("formula", &sc.formula)?;
-            sd.set_item("kind", &sc.kind)?; sd.set_item("detail", &sc.detail)?;
+            sd.set_item("sheet", &sc.sheet)?;
+            sd.set_item("ref", &sc.cell_ref)?;
+            sd.set_item("formula", &sc.formula)?;
+            sd.set_item("kind", &sc.kind)?;
+            sd.set_item("detail", &sc.detail)?;
             sums.append(sd)?;
         }
         d.set_item("sum_checks", sums)?;
@@ -248,15 +262,23 @@ impl PyWorkbook {
     fn sheet_stats<'py>(&self, py: Python<'py>, sheet: &str) -> PyResult<Bound<'py, PyDict>> {
         let st = self.inner.sheet_stats(sheet).map_err(to_py_err)?;
         let d = PyDict::new(py);
-        d.set_item("sheet", st.sheet)?; d.set_item("rows", st.rows)?; d.set_item("cols", st.cols)?;
-        d.set_item("non_empty_cells", st.non_empty_cells)?; d.set_item("formula_cells", st.formula_cells)?;
+        d.set_item("sheet", st.sheet)?;
+        d.set_item("rows", st.rows)?;
+        d.set_item("cols", st.cols)?;
+        d.set_item("non_empty_cells", st.non_empty_cells)?;
+        d.set_item("formula_cells", st.formula_cells)?;
         d.set_item("dimension", st.dimension)?;
         let cols = PyList::empty(py);
         for c in st.columns {
             let cd = PyDict::new(py);
-            cd.set_item("col", c.col)?; cd.set_item("col_letter", c.col_letter)?; cd.set_item("header", c.header)?;
-            cd.set_item("count", c.count)?; cd.set_item("numeric_count", c.numeric_count)?;
-            cd.set_item("sum", c.sum)?; cd.set_item("min", c.min)?; cd.set_item("max", c.max)?;
+            cd.set_item("col", c.col)?;
+            cd.set_item("col_letter", c.col_letter)?;
+            cd.set_item("header", c.header)?;
+            cd.set_item("count", c.count)?;
+            cd.set_item("numeric_count", c.numeric_count)?;
+            cd.set_item("sum", c.sum)?;
+            cd.set_item("min", c.min)?;
+            cd.set_item("max", c.max)?;
             cols.append(cd)?;
         }
         d.set_item("columns", cols)?;
@@ -267,26 +289,17 @@ impl PyWorkbook {
     fn read_columns<'py>(&self, py: Python<'py>, sheet: &str, cols: Vec<String>, row_start: Option<u32>, row_end: Option<u32>) -> PyResult<Bound<'py, PyDict>> {
         let sl = self.inner.read_columns(sheet, &cols, row_start, row_end).map_err(to_py_err)?;
         let d = PyDict::new(py);
-        d.set_item("sheet", sl.sheet)?; d.set_item("columns", sl.columns)?; d.set_item("total_rows", sl.total_rows)?;
-        let rows = PyList::empty(py);
-        for r in sl.rows {
-            let rd = PyDict::new(py);
-            rd.set_item("row", r.row)?;
-            let vals = PyList::empty(py);
-            for v in &r.values { vals.append(cell_value_to_py(py, v)?)?; }
-            rd.set_item("values", vals)?; rd.set_item("refs", r.refs)?;
-            rows.append(rd)?;
-        }
-        d.set_item("rows", rows)?;
+        d.set_item("sheet", sl.sheet)?;
+        d.set_item("columns", sl.columns)?;
+        d.set_item("total_rows", sl.total_rows)?;
+        d.set_item("rows", rows_vals_refs_to_py(py, sl.rows.into_iter().map(|r| (Some(r.row), r.values, r.refs)))?)?;
         Ok(d)
     }
 
     #[pyo3(signature = (sheet, region=None, select=None, filters=None, group_by=None, aggs=None, limit=None, offset=0))]
     fn query_sheet<'py>(
-        &self, py: Python<'py>, sheet: &str, region: Option<String>, select: Option<Vec<String>>,
-        filters: Option<&Bound<'py, PyList>>, group_by: Option<Vec<String>>, aggs: Option<&Bound<'py, PyList>>,
-        limit: Option<usize>, offset: usize,
-    ) -> PyResult<Bound<'py, PyDict>> {
+        &self, py: Python<'py>, sheet: &str, region: Option<String>, select: Option<Vec<String>>, filters: Option<&Bound<'py, PyList>>,
+        group_by: Option<Vec<String>>, aggs: Option<&Bound<'py, PyList>>, limit: Option<usize>, offset: usize) -> PyResult<Bound<'py, PyDict>> {
         let mut parsed_filters = Vec::new();
         if let Some(flist) = filters {
             for item in flist.iter() {
@@ -304,24 +317,15 @@ impl PyWorkbook {
                 parsed_aggs.push(oxl::QueryAgg { column, op, alias });
             }
         }
-        let opts = oxl::QueryOptions {
-            region, select: select.unwrap_or_default(), filters: parsed_filters,
-            group_by: group_by.unwrap_or_default(), aggs: parsed_aggs, limit, offset,
-        };
+        let opts = oxl::QueryOptions { region, select: select.unwrap_or_default(), filters: parsed_filters, group_by: group_by.unwrap_or_default(),
+            aggs: parsed_aggs, limit, offset };
         let res = self.inner.query_sheet(sheet, opts).map_err(to_py_err)?;
         let d = PyDict::new(py);
-        d.set_item("sheet", res.sheet)?; d.set_item("columns", res.columns)?;
-        d.set_item("total_matched", res.total_matched)?; d.set_item("truncated", res.truncated)?;
-        let rows = PyList::empty(py);
-        for r in res.rows {
-            let rd = PyDict::new(py);
-            rd.set_item("row", r.row)?;
-            let vals = PyList::empty(py);
-            for v in &r.values { vals.append(cell_value_to_py(py, v)?)?; }
-            rd.set_item("values", vals)?; rd.set_item("refs", r.refs)?;
-            rows.append(rd)?;
-        }
-        d.set_item("rows", rows)?;
+        d.set_item("sheet", res.sheet)?;
+        d.set_item("columns", res.columns)?;
+        d.set_item("total_matched", res.total_matched)?;
+        d.set_item("truncated", res.truncated)?;
+        d.set_item("rows", rows_vals_refs_to_py(py, res.rows.into_iter().map(|r| (r.row, r.values, r.refs)))?)?;
         Ok(d)
     }
 
@@ -329,8 +333,11 @@ impl PyWorkbook {
         let out = PyList::empty(py);
         for t in self.inner.detect_tables(sheet).map_err(to_py_err)? {
             let td = PyDict::new(py);
-            td.set_item("ref", t.ref_a1)?; td.set_item("header_row", t.header_row)?; td.set_item("headers", t.headers)?;
-            td.set_item("row_count", t.row_count)?; td.set_item("col_count", t.col_count)?;
+            td.set_item("ref", t.ref_a1)?;
+            td.set_item("header_row", t.header_row)?;
+            td.set_item("headers", t.headers)?;
+            td.set_item("row_count", t.row_count)?;
+            td.set_item("col_count", t.col_count)?;
             td.set_item("repeated_header_rows", t.repeated_header_rows)?;
             out.append(td)?;
         }
@@ -341,15 +348,19 @@ impl PyWorkbook {
     fn preview_grid<'py>(&self, py: Python<'py>, sheet: &str, ref_a1: Option<&str>, max_rows: u32, max_cols: u32) -> PyResult<Bound<'py, PyDict>> {
         let g = self.inner.preview_grid(sheet, ref_a1, max_rows, max_cols).map_err(to_py_err)?;
         let d = PyDict::new(py);
-        d.set_item("sheet", g.sheet)?; d.set_item("target_ref", g.target_ref)?;
-        d.set_item("total_rows", g.total_rows)?; d.set_item("total_cols", g.total_cols)?;
+        d.set_item("sheet", g.sheet)?;
+        d.set_item("target_ref", g.target_ref)?;
+        d.set_item("total_rows", g.total_rows)?;
+        d.set_item("total_cols", g.total_cols)?;
         d.set_item("truncated", g.truncated)?;
         let rows = PyList::empty(py);
         for r in g.rows {
             let row = PyList::empty(py);
             for (a1, val, f) in r {
                 let cd = PyDict::new(py);
-                cd.set_item("ref", a1)?; cd.set_item("value", cell_value_to_py(py, &val)?)?; cd.set_item("formula", f)?;
+                cd.set_item("ref", a1)?;
+                cd.set_item("value", cell_value_to_py(py, &val)?)?;
+                cd.set_item("formula", f)?;
                 row.append(cd)?;
             }
             rows.append(row)?;
@@ -500,11 +511,27 @@ fn audit_cells_to_py<'py>(py: Python<'py>, items: &[oxl::AuditCell]) -> PyResult
     let out = PyList::empty(py);
     for it in items {
         let d = PyDict::new(py);
-        d.set_item("sheet", &it.sheet)?; d.set_item("ref", &it.cell_ref)?;
-        d.set_item("formula", &it.formula)?; d.set_item("detail", &it.detail)?;
+        d.set_item("sheet", &it.sheet)?;
+        d.set_item("ref", &it.cell_ref)?;
+        d.set_item("formula", &it.formula)?;
+        d.set_item("detail", &it.detail)?;
         out.append(d)?;
     }
     Ok(out)
+}
+
+fn rows_vals_refs_to_py<'py>(py: Python<'py>, items: impl IntoIterator<Item = (Option<u32>, Vec<CellValue>, Vec<String>)>) -> PyResult<Bound<'py, PyList>> {
+    let rows = PyList::empty(py);
+    for (row, values, refs) in items {
+        let rd = PyDict::new(py);
+        rd.set_item("row", row)?;
+        let vals = PyList::empty(py);
+        for v in &values { vals.append(cell_value_to_py(py, v)?)?; }
+        rd.set_item("values", vals)?;
+        rd.set_item("refs", refs)?;
+        rows.append(rd)?;
+    }
+    Ok(rows)
 }
 
 fn parse_filters(filters: &Bound<'_, PyDict>) -> PyResult<Vec<(String, CellValue)>> {
