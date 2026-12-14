@@ -12,7 +12,8 @@ use crate::coord::{CellRef, RangeRef};
 use crate::date;
 use crate::error::Result;
 use crate::workbook::{CellValue, TableMeta, Workbook};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use crate::calc_funcs;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CalcIssue { pub sheet: String, pub cell_ref: String, pub reason: String }
@@ -21,24 +22,24 @@ pub struct CalcIssue { pub sheet: String, pub cell_ref: String, pub reason: Stri
 pub struct CalcReport { pub evaluated: usize, pub unsupported: Vec<CalcIssue>, pub errors: Vec<CalcIssue>, pub cycles: Vec<CalcIssue> }
 
 #[derive(Debug, Clone)]
-enum EvalValue { Empty, Number(f64), Text(String), Bool(bool), Error(String), Range(Vec<Vec<EvalValue>>), Unsupported(String), Cycle }
+pub(crate) enum EvalValue { Empty, Omitted, Number(f64), Text(String), Bool(bool), Error(String), Range(Vec<Vec<EvalValue>>), Unsupported(String), Cycle }
 
 impl EvalValue {
-    fn as_scalar(&self) -> EvalValue {
+    pub(crate) fn as_scalar(&self) -> EvalValue {
         match self { EvalValue::Range(rows) => rows.first().and_then(|r| r.first()).cloned().unwrap_or(EvalValue::Empty), other => other.clone() }
     }
 
-    fn to_number(&self) -> std::result::Result<f64, EvalValue> {
+    pub(crate) fn to_number(&self) -> std::result::Result<f64, EvalValue> {
         match self.as_scalar() {
-            EvalValue::Empty => Ok(0.0), EvalValue::Number(n) => Ok(n), EvalValue::Bool(b) => Ok(if b { 1.0 } else { 0.0 }),
+            EvalValue::Empty | EvalValue::Omitted => Ok(0.0), EvalValue::Number(n) => Ok(n), EvalValue::Bool(b) => Ok(if b { 1.0 } else { 0.0 }),
             EvalValue::Text(s) => s.trim().parse::<f64>().map_err(|_| EvalValue::Error("#VALUE!".into())),
             err @ (EvalValue::Error(_) | EvalValue::Unsupported(_) | EvalValue::Cycle) => Err(err), EvalValue::Range(_) => unreachable!()
         }
     }
 
-    fn to_bool(&self) -> std::result::Result<bool, EvalValue> {
+    pub(crate) fn to_bool(&self) -> std::result::Result<bool, EvalValue> {
         match self.as_scalar() {
-            EvalValue::Empty => Ok(false),
+            EvalValue::Empty | EvalValue::Omitted => Ok(false),
             EvalValue::Bool(b) => Ok(b),
             EvalValue::Number(n) => Ok(n != 0.0),
             EvalValue::Text(s) => {
@@ -51,16 +52,16 @@ impl EvalValue {
         }
     }
 
-    fn to_text(&self) -> std::result::Result<String, EvalValue> {
+    pub(crate) fn to_text(&self) -> std::result::Result<String, EvalValue> {
         match self.as_scalar() {
-            EvalValue::Empty => Ok(String::new()), EvalValue::Text(s) => Ok(s),
+            EvalValue::Empty | EvalValue::Omitted => Ok(String::new()), EvalValue::Text(s) => Ok(s),
             EvalValue::Number(n) => Ok(if n.fract() == 0.0 && n.abs() < 1e15 { format!("{}", n as i64) } else { format!("{n}") }),
             EvalValue::Bool(b) => Ok(if b { "TRUE".into() } else { "FALSE".into() }),
             err @ (EvalValue::Error(_) | EvalValue::Unsupported(_) | EvalValue::Cycle) => Err(err), EvalValue::Range(_) => unreachable!()
         }
     }
 
-    fn flatten_scalars(&self, out: &mut Vec<EvalValue>) {
+    pub(crate) fn flatten_scalars(&self, out: &mut Vec<EvalValue>) {
         match self { EvalValue::Range(rows) => { for r in rows { for v in r { out.push(v.clone()); } } } other => out.push(other.clone()) }
     }
 
@@ -78,9 +79,9 @@ impl EvalValue {
         }
     }
 
-    fn to_cell_value(&self) -> Option<CellValue> {
+    pub(crate) fn to_cell_value(&self) -> Option<CellValue> {
         match self.as_scalar() {
-            EvalValue::Empty => Some(CellValue::Empty),
+            EvalValue::Empty | EvalValue::Omitted => Some(CellValue::Empty),
             EvalValue::Number(n) => { if n.is_finite() { Some(CellValue::Number(n)) } else { Some(CellValue::Error("#NUM!".into())) } }
             EvalValue::Text(s) => Some(CellValue::Text(s)), EvalValue::Bool(b) => Some(CellValue::Bool(b)), EvalValue::Error(e) => Some(CellValue::Error(e)),
             EvalValue::Unsupported(_) | EvalValue::Cycle | EvalValue::Range(_) => None
@@ -93,7 +94,7 @@ impl EvalValue {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-enum Expr {
+pub(crate) enum Expr {
     Number(f64),
     Text(String),
     Bool(bool),
@@ -109,13 +110,15 @@ enum Expr {
     Unary { op: UnaryOp, expr: Box<Expr> },
     Binary { op: BinOp, left: Box<Expr>, right: Box<Expr> },
     Call { name: String, args: Vec<Expr> },
+    Omitted,
+    ExternalRef { book: String, sheet: Option<String>, target: String },
 }
 
 #[derive(Debug, Clone, Copy)]
-enum UnaryOp { Plus, Neg, Percent }
+pub(crate) enum UnaryOp { Plus, Neg, Percent }
 
 #[derive(Debug, Clone, Copy)]
-enum BinOp { Add, Sub, Mul, Div, Pow, Concat, Eq, Ne, Lt, Le, Gt, Ge }
+pub(crate) enum BinOp { Add, Sub, Mul, Div, Pow, Concat, Eq, Ne, Lt, Le, Gt, Ge }
 
 #[derive(Debug, Clone, PartialEq)]
 enum Tok {
@@ -358,9 +361,22 @@ impl Parser {
                 if !matches!(self.bump(), Tok::RParen) { return Err("expected ')'".into()); }
                 Ok(inner)
             }
-            Tok::Bracket(content) => parse_structured_ref(None, &content),
+            Tok::Bracket(content) => {
+                if matches!(self.peek(), Tok::Ident(_)) && matches!(self.peek_next(), Tok::Bang) {
+                    let Tok::Ident(sh) = self.bump() else { unreachable!() };
+                    self.bump();
+                    let target = self.parse_external_target();
+                    Ok(Expr::ExternalRef { book: content, sheet: Some(sh), target })
+                } else { parse_structured_ref(None, &content) }
+            }
             Tok::QuotedSheet(sheet) => {
                 if !matches!(self.bump(), Tok::Bang) { return Err(format!("expected '!' after sheet '{sheet}'")); }
+                if let Some(rest) = sheet.strip_prefix('[') {
+                    if let Some((book, sh)) = rest.split_once(']') {
+                        let target = self.parse_external_target();
+                        return Ok(Expr::ExternalRef { book: book.to_string(), sheet: Some(sh.to_string()), target });
+                    }
+                }
                 self.parse_ref_after_sheet(Some(sheet))
             }
             Tok::Ident(ident) => {
@@ -368,15 +384,21 @@ impl Parser {
                 if matches!(self.peek(), Tok::Bang) { self.bump(); return self.parse_ref_after_sheet(Some(ident)); }
                 // Structured table reference: `Aufträge[Netto]`
                 if let Tok::Bracket(content) = self.peek().clone() { self.bump(); return parse_structured_ref(Some(ident), &content); }
-                // Function call: `SUM(...)`
+                // Function call: `SUM(...)` (including omitted args like `XLOOKUP(k, l, r, , 2)` and `_xlfn.` prefixes)
                 if matches!(self.peek(), Tok::LParen) {
                     self.bump();
                     let mut args = Vec::new();
                     if !matches!(self.peek(), Tok::RParen) {
-                        loop { args.push(self.parse_expr(0)?); if matches!(self.peek(), Tok::Comma) { self.bump(); } else { break; } }
+                        loop {
+                            if matches!(self.peek(), Tok::Comma | Tok::RParen) { args.push(Expr::Omitted); }
+                            else { args.push(self.parse_expr(0)?); }
+                            if matches!(self.peek(), Tok::Comma) { self.bump(); } else { break; }
+                        }
                     }
                     if !matches!(self.bump(), Tok::RParen) { return Err(format!("expected ')' closing {ident}(...)")); }
-                    return Ok(Expr::Call { name: ident.to_ascii_uppercase(), args });
+                    let upper = ident.to_ascii_uppercase();
+                    let name = upper.strip_prefix("_XLFN.").or_else(|| upper.strip_prefix("_XLWS.")).unwrap_or(&upper).to_string();
+                    return Ok(Expr::Call { name, args });
                 }
                 // Boolean literals
                 if ident.eq_ignore_ascii_case("TRUE") { return Ok(Expr::Bool(true)); }
@@ -392,6 +414,15 @@ impl Parser {
         match self.bump() {
             Tok::Ident(ident) => self.finish_cell_or_range(sheet, &ident), other => Err(format!("expected cell reference after '!', got {other:?}"))
         }
+    }
+
+    fn parse_external_target(&mut self) -> String {
+        let mut s = match self.bump() { Tok::Ident(id) => id, _ => String::new() };
+        if matches!(self.peek(), Tok::Colon) && matches!(self.peek_next(), Tok::Ident(_)) {
+            self.bump();
+            if let Tok::Ident(end) = self.bump() { s.push(':'); s.push_str(&end); }
+        }
+        s
     }
 
     fn finish_cell_or_range(&mut self, sheet: Option<String>, first: &str) -> std::result::Result<Expr, String> {
@@ -463,7 +494,7 @@ fn parse_structured_ref(table: Option<String>, raw_inside: &str) -> std::result:
     Ok(Expr::TableRef { table, column: col, this_row: false })
 }
 
-fn parse_formula(formula: &str) -> std::result::Result<Expr, String> {
+pub(crate) fn parse_formula(formula: &str) -> std::result::Result<Expr, String> {
     let toks = tokenize(formula)?;
     let mut parser = Parser::new(toks);
     let expr = parser.parse_expr(0)?;
@@ -477,7 +508,7 @@ fn parse_formula(formula: &str) -> std::result::Result<Expr, String> {
 
 struct Evaluator<'a> {
     wb: &'a Workbook, date_1904: bool, tables: Vec<TableMeta>, formulas: HashMap<(String, CellRef), String>, memo: HashMap<(String, CellRef), EvalValue>,
-    visiting: HashSet<(String, CellRef)>, visiting_names: HashSet<String>
+    visiting: HashSet<(String, CellRef)>, visiting_names: HashSet<String>, hidden_cache: HashMap<String, HashSet<u32>>
 }
 
 impl<'a> Evaluator<'a> {
@@ -485,7 +516,7 @@ impl<'a> Evaluator<'a> {
         let mut formulas = HashMap::with_capacity(formula_cells.len());
         for (sheet, coord, f) in formula_cells { formulas.insert((sheet.clone(), *coord), f.clone()); }
         Ok(Self { wb, date_1904: wb.is_date_1904(), tables: wb.tables()?, formulas, memo: HashMap::new(), visiting: HashSet::new(),
-            visiting_names: HashSet::new() })
+            visiting_names: HashSet::new(), hidden_cache: HashMap::new() })
     }
 
     fn eval_cell(&mut self, sheet: &str, coord: CellRef) -> EvalValue {
@@ -520,15 +551,9 @@ impl<'a> Evaluator<'a> {
             }
             Expr::Name(name) => self.eval_defined_name(name, current_sheet, current_cell),
             Expr::TableRef { table, column, this_row } => self.eval_table_ref(table.as_deref(), column, *this_row, current_sheet, current_cell),
-            Expr::Unary { op, expr } => {
-                let v = self.eval_expr(expr, current_sheet, current_cell);
-                match v.to_number() {
-                    Ok(n) => match op {
-                        UnaryOp::Plus => EvalValue::Number(n), UnaryOp::Neg => EvalValue::Number(-n), UnaryOp::Percent => EvalValue::Number(n / 100.0)
-                    },
-                    Err(e) => e,
-                }
-            }
+            Expr::Omitted => EvalValue::Omitted,
+            Expr::ExternalRef { book, .. } => EvalValue::Unsupported(format!("external workbook reference '[{book}]'")),
+            Expr::Unary { op, expr } => { let v = self.eval_expr(expr, current_sheet, current_cell); eval_unary(*op, v) }
             Expr::Binary { op, left, right } => {
                 let l = self.eval_expr(left, current_sheet, current_cell);
                 let r = self.eval_expr(right, current_sheet, current_cell);
@@ -611,32 +636,114 @@ impl<'a> Evaluator<'a> {
                 let v = self.eval_expr(&args[0], sheet, cell);
                 match v { EvalValue::Error(ref code) if code.eq_ignore_ascii_case("#N/A") => self.eval_expr(&args[1], sheet, cell), other => other }
             }
+            "SUBTOTAL" => self.eval_subtotal(args, sheet, cell),
+            "AGGREGATE" => self.eval_aggregate(args, sheet, cell),
             _ => {
-                // Eagerly evaluate arguments for all other built-in functions.
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
                     let v = self.eval_expr(a, sheet, cell);
                     if matches!(v, EvalValue::Cycle | EvalValue::Unsupported(_)) { return v; }
                     vals.push(v);
                 }
-                dispatch_eager_function(name, &vals)
+                dispatch_eager_function(name, &vals, self.date_1904)
             }
         }
     }
+
+    fn is_hidden_row(&mut self, sheet: &str, row: u32) -> bool {
+        if !self.hidden_cache.contains_key(sheet) {
+            let set = self.wb.hidden_rows(sheet).unwrap_or_default();
+            self.hidden_cache.insert(sheet.to_string(), set);
+        }
+        self.hidden_cache.get(sheet).is_some_and(|s| s.contains(&row))
+    }
+
+    fn is_nested_subtotal(&self, sheet: &str, coord: CellRef, include_aggregate: bool) -> bool {
+        let Some(f) = self.formulas.get(&(sheet.to_string(), coord)) else { return false; };
+        let u = f.to_ascii_uppercase();
+        u.contains("SUBTOTAL(") || (include_aggregate && u.contains("AGGREGATE("))
+    }
+
+    fn collect_filtered_arg(&mut self, expr: &Expr, sheet: &str, cell: CellRef, skip_hidden: bool, skip_nested: bool, skip_agg: bool, out: &mut Vec<EvalValue>) -> Option<EvalValue> {
+        match expr {
+            Expr::Range { sheet: s_opt, range } => {
+                let s = s_opt.as_deref().unwrap_or(sheet);
+                for r in range.start.row..=range.end.row {
+                    if skip_hidden && self.is_hidden_row(s, r) { continue; }
+                    for c in range.start.col..=range.end.col {
+                        let coord = CellRef { row: r, col: c };
+                        if skip_nested && self.is_nested_subtotal(s, coord, skip_agg) { continue; }
+                        let v = self.eval_cell(s, coord);
+                        if matches!(v, EvalValue::Cycle | EvalValue::Unsupported(_)) { return Some(v); }
+                        out.push(v);
+                    }
+                }
+            }
+            Expr::Cell { sheet: s_opt, coord } => {
+                let s = s_opt.as_deref().unwrap_or(sheet);
+                if !(skip_hidden && self.is_hidden_row(s, coord.row)) && !(skip_nested && self.is_nested_subtotal(s, *coord, skip_agg)) {
+                    let v = self.eval_cell(s, *coord);
+                    if matches!(v, EvalValue::Cycle | EvalValue::Unsupported(_)) { return Some(v); }
+                    out.push(v);
+                }
+            }
+            other => {
+                let v = self.eval_expr(other, sheet, cell);
+                if matches!(v, EvalValue::Cycle | EvalValue::Unsupported(_)) { return Some(v); }
+                v.flatten_scalars(out);
+            }
+        }
+        None
+    }
+
+    fn eval_subtotal(&mut self, args: &[Expr], sheet: &str, cell: CellRef) -> EvalValue {
+        if args.len() < 2 { return EvalValue::Error("#VALUE!".into()); }
+        let code = match self.eval_expr(&args[0], sheet, cell).to_number() { Ok(n) => n.trunc() as i32, Err(e) => return e };
+        let (func_num, skip_hidden) = if (1..=11).contains(&code) { (code, false) } else if (101..=111).contains(&code) { (code - 100, true) } else { return EvalValue::Error("#VALUE!".into()); };
+        let mut vals = Vec::new();
+        for a in &args[1..] { if let Some(stop) = self.collect_filtered_arg(a, sheet, cell, skip_hidden, true, false, &mut vals) { return stop; } }
+        calc_funcs::aggregate_values(func_num, &vals, false, None)
+    }
+
+    fn eval_aggregate(&mut self, args: &[Expr], sheet: &str, cell: CellRef) -> EvalValue {
+        if args.len() < 3 { return EvalValue::Error("#VALUE!".into()); }
+        let func_num = match self.eval_expr(&args[0], sheet, cell).to_number() { Ok(n) => n.trunc() as i32, Err(e) => return e };
+        let opt = match self.eval_expr(&args[1], sheet, cell).to_number() { Ok(n) => n.trunc() as i32, Err(e) => return e };
+        if !(0..=7).contains(&opt) { return EvalValue::Error("#VALUE!".into()); }
+        let (skip_nested, skip_hidden, ignore_errors) = (matches!(opt, 0 | 1 | 2 | 3), matches!(opt, 1 | 3 | 5 | 7), matches!(opt, 2 | 3 | 6 | 7));
+        let needs_k = matches!(func_num, 14..=19);
+        let (ref_args, k_opt) = if needs_k {
+            if args.len() < 4 { return EvalValue::Error("#VALUE!".into()); }
+            let k = match self.eval_expr(args.last().unwrap(), sheet, cell).to_number() { Ok(n) => n, Err(e) => return e };
+            (&args[2..args.len() - 1], Some(k))
+        } else { (&args[2..], None) };
+        let mut vals = Vec::new();
+        for a in ref_args { if let Some(stop) = self.collect_filtered_arg(a, sheet, cell, skip_hidden, skip_nested, true, &mut vals) { return stop; } }
+        calc_funcs::aggregate_values(func_num, &vals, ignore_errors, k_opt)
+    }
 }
 
-fn eval_binary(op: BinOp, l: EvalValue, r: EvalValue) -> EvalValue {
-    let l = l.as_scalar();
-    let r = r.as_scalar();
-    for v in [&l, &r] { if matches!(v, EvalValue::Cycle | EvalValue::Unsupported(_) | EvalValue::Error(_)) { return v.clone(); } }
+fn eval_unary(op: UnaryOp, v: EvalValue) -> EvalValue {
+    if let EvalValue::Range(rows) = v {
+        return EvalValue::Range(rows.into_iter().map(|r| r.into_iter().map(|c| eval_unary(op, c)).collect()).collect());
+    }
+    match v.to_number() {
+        Ok(n) => match op {
+            UnaryOp::Plus => EvalValue::Number(n), UnaryOp::Neg => EvalValue::Number(-n), UnaryOp::Percent => EvalValue::Number(n / 100.0)
+        },
+        Err(e) => e,
+    }
+}
 
+fn eval_binary_scalar(op: BinOp, l: EvalValue, r: EvalValue) -> EvalValue {
+    for v in [&l, &r] { if matches!(v, EvalValue::Cycle | EvalValue::Unsupported(_) | EvalValue::Error(_)) { return v.clone(); } }
     match op {
         BinOp::Concat => match (l.to_text(), r.to_text()) { (Ok(a), Ok(b)) => EvalValue::Text(format!("{a}{b}")), (Err(e), _) | (_, Err(e)) => e },
         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Pow => {
             let (Ok(a), Ok(b)) = (l.to_number(), r.to_number()) else { return EvalValue::Error("#VALUE!".into()); };
             match op {
                 BinOp::Add => EvalValue::Number(a + b), BinOp::Sub => EvalValue::Number(a - b), BinOp::Mul => EvalValue::Number(a * b),
-                BinOp::Div => { if b == 0.0 { EvalValue::Error("#DIV/0!".into()) } else { EvalValue::Number(a / b) } }
+                BinOp::Div => if b == 0.0 { EvalValue::Error("#DIV/0!".into()) } else { EvalValue::Number(a / b) },
                 BinOp::Pow => EvalValue::Number(a.powf(b)), _ => unreachable!()
             }
         }
@@ -651,22 +758,48 @@ fn eval_binary(op: BinOp, l: EvalValue, r: EvalValue) -> EvalValue {
     }
 }
 
+pub(crate) fn eval_binary(op: BinOp, l: EvalValue, r: EvalValue) -> EvalValue {
+    if !matches!(l, EvalValue::Range(_)) && !matches!(r, EvalValue::Range(_)) { return eval_binary_scalar(op, l, r); }
+    let lg = match l { EvalValue::Range(g) => g, s => vec![vec![s]] };
+    let rg = match r { EvalValue::Range(g) => g, s => vec![vec![s]] };
+    let (lr, lc) = (lg.len(), lg.first().map_or(0, Vec::len));
+    let (rr, rc) = (rg.len(), rg.first().map_or(0, Vec::len));
+    let (rows, cols) = (lr.max(rr), lc.max(rc));
+    let mut out = Vec::with_capacity(rows);
+    for i in 0..rows {
+        let mut row = Vec::with_capacity(cols);
+        for j in 0..cols {
+            let lv = if lr == 1 { lg[0].get(if lc == 1 { 0 } else { j }) } else { lg.get(i).and_then(|r| r.get(if lc == 1 { 0 } else { j })) };
+            let rv = if rr == 1 { rg[0].get(if rc == 1 { 0 } else { j }) } else { rg.get(i).and_then(|r| r.get(if rc == 1 { 0 } else { j })) };
+            row.push(match (lv, rv) { (Some(a), Some(b)) => eval_binary_scalar(op, a.clone(), b.clone()), _ => EvalValue::Error("#N/A".into()) });
+        }
+        out.push(row);
+    }
+    EvalValue::Range(out)
+}
+
 /// Excel comparison semantics (case-insensitive text, type rank: Number < Text < Bool).
-fn compare_excel(a: &EvalValue, b: &EvalValue) -> i8 {
+pub(crate) fn compare_excel(a: &EvalValue, b: &EvalValue) -> i8 {
+    let a = if matches!(a, EvalValue::Omitted) { &EvalValue::Empty } else { a };
+    let b = if matches!(b, EvalValue::Omitted) { &EvalValue::Empty } else { b };
     match (a, b) {
-        (EvalValue::Empty, EvalValue::Empty) => 0, (EvalValue::Empty, EvalValue::Number(n)) => 0.0f64.total_cmp(n) as i8,
-        (EvalValue::Number(n), EvalValue::Empty) => n.total_cmp(&0.0) as i8, (EvalValue::Empty, EvalValue::Text(s)) => "".cmp(s.as_str()) as i8,
+        (EvalValue::Empty, EvalValue::Empty) => 0, (EvalValue::Empty, EvalValue::Number(n)) => if n.abs() <= 1e-30 { 0 } else { 0.0f64.total_cmp(n) as i8 },
+        (EvalValue::Number(n), EvalValue::Empty) => if n.abs() <= 1e-30 { 0 } else { n.total_cmp(&0.0) as i8 },
+        (EvalValue::Empty, EvalValue::Text(s)) => "".cmp(s.as_str()) as i8,
         (EvalValue::Text(s), EvalValue::Empty) => s.as_str().cmp("") as i8, (EvalValue::Empty, EvalValue::Bool(v)) => false.cmp(v) as i8,
         (EvalValue::Bool(v), EvalValue::Empty) => v.cmp(&false) as i8,
-        (EvalValue::Number(x), EvalValue::Number(y)) => { if (x - y).abs() < 1e-12 { 0 } else if x < y { -1 } else { 1 } }
+        (EvalValue::Number(x), EvalValue::Number(y)) => {
+            let tol = 1e-12 * x.abs().max(y.abs()).max(1e-30);
+            if (x - y).abs() <= tol { 0 } else if x < y { -1 } else { 1 }
+        }
         (EvalValue::Text(x), EvalValue::Text(y)) => x.to_lowercase().cmp(&y.to_lowercase()) as i8, (EvalValue::Bool(x), EvalValue::Bool(y)) => x.cmp(y) as i8,
         _ => type_rank(a).cmp(&type_rank(b)) as i8
     }
 }
 
-fn type_rank(v: &EvalValue) -> u8 { match v { EvalValue::Number(_) | EvalValue::Empty => 0, EvalValue::Text(_) => 1, EvalValue::Bool(_) => 2, _ => 3 } }
+fn type_rank(v: &EvalValue) -> u8 { match v { EvalValue::Number(_) | EvalValue::Empty | EvalValue::Omitted => 0, EvalValue::Text(_) => 1, EvalValue::Bool(_) => 2, _ => 3 } }
 
-fn dispatch_eager_function(name: &str, args: &[EvalValue]) -> EvalValue {
+fn dispatch_eager_function(name: &str, args: &[EvalValue], date_1904: bool) -> EvalValue {
     match name {
         "TRUE" => EvalValue::Bool(true),
         "FALSE" => EvalValue::Bool(false),
@@ -759,13 +892,6 @@ fn dispatch_eager_function(name: &str, args: &[EvalValue]) -> EvalValue {
         "INT" => match args.first().map(EvalValue::to_number) {
             Some(Ok(n)) => EvalValue::Number(n.floor()), Some(Err(e)) => e, None => EvalValue::Error("#VALUE!".into())
         },
-        "ROUND" => {
-            if args.len() != 2 { return EvalValue::Error("#VALUE!".into()); }
-            match (args[0].to_number(), args[1].to_number()) {
-                (Ok(n), Ok(digits)) => { let factor = 10f64.powi(digits.trunc() as i32); EvalValue::Number((n * factor).round() / factor) }
-                (Err(e), _) | (_, Err(e)) => e,
-            }
-        }
         "MOD" => {
             if args.len() != 2 { return EvalValue::Error("#VALUE!".into()); }
             match (args[0].to_number(), args[1].to_number()) {
@@ -834,145 +960,18 @@ fn dispatch_eager_function(name: &str, args: &[EvalValue]) -> EvalValue {
             let slice = if name == "LEFT" { &chars[..n.min(chars.len())] } else { let start = chars.len().saturating_sub(n); &chars[start..] };
             EvalValue::Text(slice.iter().collect())
         }
-        "SUMIF" => eval_sumif(args),
-        "SUMIFS" => eval_sumifs(args),
+        "SUMIF" | "SUMIFS" | "COUNTIF" | "COUNTIFS" | "AVERAGEIF" | "AVERAGEIFS" | "MINIFS" | "MAXIFS" => calc_funcs::eval_conditional_agg(name, args),
         "SUMPRODUCT" => eval_sumproduct(args),
-        "COUNTIF" => eval_countif(args),
-        "COUNTIFS" => eval_countifs(args),
-        "VLOOKUP" => eval_vlookup(args),
-        "XLOOKUP" => eval_xlookup(args),
-        "MATCH" => eval_match(args),
-        "INDEX" => eval_index(args),
+        "VLOOKUP" | "XLOOKUP" | "MATCH" | "XMATCH" | "INDEX" => calc_funcs::eval_lookup(name, args),
+        "ROUND" | "ROUNDUP" | "ROUNDDOWN" | "MROUND" | "TRUNC" | "CEILING" | "CEILING.MATH" | "FLOOR" | "FLOOR.MATH" => calc_funcs::eval_rounding(name, args),
+        "DATE" | "YEAR" | "MONTH" | "DAY" | "EDATE" | "EOMONTH" | "DAYS" | "WORKDAY" | "NETWORKDAYS" => calc_funcs::eval_date_fn(name, args, date_1904),
+        "PMT" | "PV" | "FV" | "NPV" | "IRR" | "XNPV" | "XIRR" => calc_funcs::eval_financial(name, args, date_1904),
+        "FILTER" | "SORT" | "UNIQUE" => calc_funcs::eval_dynamic_array(name, args),
+        "MID" | "SUBSTITUTE" | "TEXTJOIN" | "VALUE" | "NUMBERVALUE" | "TEXT" => calc_funcs::eval_text_fn(name, args, date_1904),
         other => EvalValue::Unsupported(format!("unsupported Excel function '{other}'")),
     }
 }
 
-fn eval_sumif(args: &[EvalValue]) -> EvalValue {
-    if args.len() < 2 || args.len() > 3 { return EvalValue::Error("#VALUE!".into()); }
-    let mut crit_vals = Vec::new();
-    args[0].flatten_scalars(&mut crit_vals);
-    let mut sum_vals = Vec::new();
-    args.get(2).unwrap_or(&args[0]).flatten_scalars(&mut sum_vals);
-    let criteria = args[1].as_scalar();
-    let mut total = 0.0;
-    for (c, s) in crit_vals.iter().zip(sum_vals.iter()) { if matches_criteria(c, &criteria) { if let EvalValue::Number(n) = s { total += n; } } }
-    EvalValue::Number(total)
-}
-
-fn eval_sumifs(args: &[EvalValue]) -> EvalValue {
-    if args.len() < 3 || args.len() % 2 == 0 { return EvalValue::Error("#VALUE!".into()); }
-    let mut sum_vals = Vec::new();
-    args[0].flatten_scalars(&mut sum_vals);
-    let mut pairs = Vec::new();
-    for chunk in args[1..].chunks(2) {
-        let mut range_vals = Vec::new();
-        chunk[0].flatten_scalars(&mut range_vals);
-        if range_vals.len() != sum_vals.len() { return EvalValue::Error("#VALUE!".into()); }
-        pairs.push((range_vals, chunk[1].as_scalar()));
-    }
-    let mut total = 0.0;
-    for (idx, s) in sum_vals.iter().enumerate() {
-        if pairs.iter().all(|(rv, crit)| matches_criteria(&rv[idx], crit)) { if let EvalValue::Number(n) = s { total += n; } }
-    }
-    EvalValue::Number(total)
-}
-
-fn eval_countif(args: &[EvalValue]) -> EvalValue {
-    if args.len() != 2 { return EvalValue::Error("#VALUE!".into()); }
-    let mut vals = Vec::new();
-    args[0].flatten_scalars(&mut vals);
-    let criteria = args[1].as_scalar();
-    let count = vals.iter().filter(|v| matches_criteria(v, &criteria)).count();
-    EvalValue::Number(count as f64)
-}
-
-fn eval_countifs(args: &[EvalValue]) -> EvalValue {
-    if args.len() < 2 || args.len() % 2 != 0 { return EvalValue::Error("#VALUE!".into()); }
-    let mut pairs = Vec::new();
-    let mut expected_len = None;
-    for chunk in args.chunks(2) {
-        let mut vals = Vec::new();
-        chunk[0].flatten_scalars(&mut vals);
-        if let Some(len) = expected_len { if vals.len() != len { return EvalValue::Error("#VALUE!".into()); } }
-        else { expected_len = Some(vals.len()); }
-        pairs.push((vals, chunk[1].as_scalar()));
-    }
-    let len = expected_len.unwrap_or(0);
-    let count = (0..len).filter(|&i| pairs.iter().all(|(rv, crit)| matches_criteria(&rv[i], crit))).count();
-    EvalValue::Number(count as f64)
-}
-
-fn matches_criteria(val: &EvalValue, criteria: &EvalValue) -> bool {
-    if let EvalValue::Text(s) = criteria {
-        let trimmed = s.trim();
-        for (prefix, op) in [(">=", BinOp::Ge), ("<=", BinOp::Le), ("<>", BinOp::Ne), (">", BinOp::Gt), ("<", BinOp::Lt), ("=", BinOp::Eq)] {
-            if let Some(rest) = trimmed.strip_prefix(prefix) {
-                let rhs = if let Ok(n) = rest.trim().parse::<f64>() { EvalValue::Number(n) } else { EvalValue::Text(rest.to_string()) };
-                return matches!(eval_binary(op, val.clone(), rhs), EvalValue::Bool(true));
-            }
-        }
-    }
-    compare_excel(val, criteria) == 0
-}
-
-fn eval_vlookup(args: &[EvalValue]) -> EvalValue {
-    if args.len() < 3 || args.len() > 4 { return EvalValue::Error("#VALUE!".into()); }
-    let needle = args[0].as_scalar();
-    let EvalValue::Range(ref rows) = args[1] else { return EvalValue::Error("#VALUE!".into()); };
-    let Ok(col_idx) = args[2].to_number() else { return EvalValue::Error("#VALUE!".into()); };
-    let col_idx = col_idx.trunc() as isize;
-    if col_idx < 1 { return EvalValue::Error("#VALUE!".into()); }
-    let exact = match args.get(3) { Some(v) => matches!(v.to_bool(), Ok(false)), None => false };
-    if !exact { return EvalValue::Unsupported("approximate VLOOKUP (range_lookup=TRUE)".into()); }
-    for row in rows {
-        if let Some(first) = row.first() {
-            if compare_excel(first, &needle) == 0 { return row.get((col_idx - 1) as usize).cloned().unwrap_or_else(|| EvalValue::Error("#REF!".into())); }
-        }
-    }
-    EvalValue::Error("#N/A".into())
-}
-
-fn eval_match(args: &[EvalValue]) -> EvalValue {
-    if args.len() < 2 || args.len() > 3 { return EvalValue::Error("#VALUE!".into()); }
-    let needle = args[0].as_scalar();
-    let match_type = args.get(2).and_then(|v| v.to_number().ok()).map(|n| n.trunc() as i32).unwrap_or(1);
-    if match_type != 0 { return EvalValue::Unsupported(format!("MATCH with match_type={match_type}")); }
-    let mut vals = Vec::new();
-    args[1].flatten_scalars(&mut vals);
-    for (idx, v) in vals.iter().enumerate() { if compare_excel(v, &needle) == 0 { return EvalValue::Number((idx + 1) as f64); } }
-    EvalValue::Error("#N/A".into())
-}
-
-fn eval_index(args: &[EvalValue]) -> EvalValue {
-    if args.len() < 2 || args.len() > 3 { return EvalValue::Error("#VALUE!".into()); }
-    let EvalValue::Range(ref grid) = args[0] else { return EvalValue::Error("#VALUE!".into()); };
-    let Ok(r) = args[1].to_number() else { return EvalValue::Error("#VALUE!".into()); };
-    let c = match args.get(2) { Some(v) => match v.to_number() { Ok(n) => n.trunc() as usize, Err(e) => return e }, None => 1 };
-    let r = r.trunc() as usize;
-    if r == 0 || c == 0 { return EvalValue::Error("#VALUE!".into()); }
-    grid.get(r - 1).and_then(|row| row.get(c - 1)).cloned().unwrap_or_else(|| EvalValue::Error("#REF!".into()))
-}
-
-fn eval_xlookup(args: &[EvalValue]) -> EvalValue {
-    if args.len() < 3 || args.len() > 6 { return EvalValue::Error("#VALUE!".into()); }
-    let needle = args[0].as_scalar();
-    let mut lookup_vals = Vec::new();
-    args[1].flatten_scalars(&mut lookup_vals);
-    let mut return_vals = Vec::new();
-    args[2].flatten_scalars(&mut return_vals);
-    if lookup_vals.len() != return_vals.len() { return EvalValue::Error("#VALUE!".into()); }
-    let if_not_found = args.get(3).map(EvalValue::as_scalar).unwrap_or_else(|| EvalValue::Error("#N/A".into()));
-    let match_mode = args.get(4).and_then(|v| v.to_number().ok()).map(|n| n.trunc() as i32).unwrap_or(0);
-    if match_mode != 0 { return EvalValue::Unsupported(format!("XLOOKUP with match_mode={match_mode}")); }
-    let search_mode = args.get(5).and_then(|v| v.to_number().ok()).map(|n| n.trunc() as i32).unwrap_or(1);
-
-    let matched_idx = match search_mode {
-        1 => lookup_vals.iter().position(|v| compare_excel(v, &needle) == 0), -1 => lookup_vals.iter().rposition(|v| compare_excel(v, &needle) == 0),
-        other => { return EvalValue::Unsupported(format!("XLOOKUP with search_mode={other}")); }
-    };
-
-    match matched_idx { Some(idx) => return_vals[idx].clone(), None => if_not_found }
-}
 
 fn eval_sumproduct(args: &[EvalValue]) -> EvalValue {
     if args.is_empty() { return EvalValue::Error("#VALUE!".into()); }
@@ -991,8 +990,8 @@ fn eval_sumproduct(args: &[EvalValue]) -> EvalValue {
         let mut prod = 1.0;
         for arr in &arrays {
             match &arr[i] {
-                EvalValue::Number(n) => prod *= n, EvalValue::Bool(b) => prod *= if *b { 1.0 } else { 0.0 },
-                EvalValue::Empty | EvalValue::Text(_) => prod = 0.0, EvalValue::Error(_) => return arr[i].clone(), other => return other.clone()
+                EvalValue::Number(n) => prod *= n, EvalValue::Bool(_) | EvalValue::Empty | EvalValue::Omitted | EvalValue::Text(_) => prod = 0.0,
+                EvalValue::Error(_) => return arr[i].clone(), other => return other.clone()
             }
         }
         total += prod;
@@ -1004,7 +1003,7 @@ fn eval_sumproduct(args: &[EvalValue]) -> EvalValue {
 // Dependency Extraction (bonus for agent impact analysis)
 // ---------------------------------------------------------------------------
 
-fn collect_expr_deps(
+pub(crate) fn collect_expr_deps(
     wb: &Workbook, expr: &Expr, current_sheet: &str, current_cell: CellRef, tables: &[TableMeta], visiting_names: &mut HashSet<String>,
     out: &mut HashSet<(String, CellRef)>) {
     match expr {
@@ -1049,7 +1048,7 @@ fn collect_expr_deps(
             collect_expr_deps(wb, right, current_sheet, current_cell, tables, visiting_names, out);
         }
         Expr::Call { args, .. } => { for a in args { collect_expr_deps(wb, a, current_sheet, current_cell, tables, visiting_names, out); } }
-        Expr::Number(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Error(_) => {}
+        Expr::Number(_) | Expr::Text(_) | Expr::Bool(_) | Expr::Error(_) | Expr::Omitted | Expr::ExternalRef { .. } => {}
     }
 }
 
@@ -1057,69 +1056,47 @@ fn collect_expr_deps(
 // Public Workbook Methods
 // ---------------------------------------------------------------------------
 
+pub(crate) struct EvalSnapshot {
+    pub evaluated: Vec<(String, CellRef, CellValue)>,
+    pub unsupported: Vec<(String, CellRef, String)>,
+    pub errors: Vec<(String, CellRef, String)>,
+    pub cycles: Vec<(String, CellRef)>,
+    pub values: HashMap<(String, CellRef), EvalValue>,
+}
+
+pub(crate) fn evaluate_all(wb: &Workbook) -> Result<EvalSnapshot> {
+    let formula_cells = wb.collect_formula_cells()?;
+    let mut evaluator = Evaluator::new(wb, &formula_cells)?;
+    let mut snap = EvalSnapshot { evaluated: Vec::new(), unsupported: Vec::new(), errors: Vec::new(), cycles: Vec::new(), values: HashMap::new() };
+    for (sheet, coord, _) in &formula_cells {
+        let val = evaluator.eval_cell(sheet, *coord);
+        snap.values.insert((sheet.clone(), *coord), val.clone());
+        match val {
+            EvalValue::Unsupported(reason) => snap.unsupported.push((sheet.clone(), *coord, reason)),
+            EvalValue::Cycle => snap.cycles.push((sheet.clone(), *coord)),
+            other => {
+                if let EvalValue::Error(ref code) = other { snap.errors.push((sheet.clone(), *coord, code.clone())); }
+                if let Some(cv) = other.to_cell_value() { snap.evaluated.push((sheet.clone(), *coord, cv)); }
+            }
+        }
+    }
+    Ok(snap)
+}
+
 impl Workbook {
     /// Recalculate all supported formula cells in-process and write updated `<v>` caches
     /// directly back into the live XML trees.
-    ///
-    /// Unsupported functions and circular references are reported honestly without guessing
-    /// and leave their affected cells marked `stale = true`.
     pub fn recalculate(&self) -> Result<CalcReport> {
-        let formula_cells = self.collect_formula_cells()?;
-        let mut evaluator = Evaluator::new(self, &formula_cells)?;
-
-        let mut report = CalcReport::default();
-        let mut to_write: Vec<(String, CellRef, CellValue)> = Vec::new();
-        let mut unsupported_coords: Vec<(String, CellRef)> = Vec::new();
-
-        for (sheet, coord, _) in &formula_cells {
-            let val = evaluator.eval_cell(sheet, *coord);
-            match val {
-                EvalValue::Unsupported(reason) => {
-                    report.unsupported.push(CalcIssue { sheet: sheet.clone(), cell_ref: coord.to_a1(), reason });
-                    unsupported_coords.push((sheet.clone(), *coord));
-                }
-                EvalValue::Cycle => {
-                    report.cycles.push(CalcIssue { sheet: sheet.clone(), cell_ref: coord.to_a1(), reason: "circular formula reference detected".into() });
-                    unsupported_coords.push((sheet.clone(), *coord));
-                }
-                other => {
-                    if let EvalValue::Error(ref err_code) = other {
-                        report.errors.push(CalcIssue { sheet: sheet.clone(), cell_ref: coord.to_a1(), reason: err_code.clone() });
-                    }
-                    if let Some(cv) = other.to_cell_value() {
-                        to_write.push((sheet.clone(), *coord, cv));
-                        report.evaluated += 1;
-                    }
-                }
-            }
-        }
-
-        self.apply_calc_results(to_write, unsupported_coords)?;
+        let snap = evaluate_all(self)?;
+        let report = CalcReport {
+            evaluated: snap.evaluated.len(),
+            unsupported: snap.unsupported.iter().map(|(s, c, r)| CalcIssue { sheet: s.clone(), cell_ref: c.to_a1(), reason: r.clone() }).collect(),
+            errors: snap.errors.iter().map(|(s, c, r)| CalcIssue { sheet: s.clone(), cell_ref: c.to_a1(), reason: r.clone() }).collect(),
+            cycles: snap.cycles.iter().map(|(s, c)| CalcIssue { sheet: s.clone(), cell_ref: c.to_a1(), reason: "circular formula reference detected".into() }).collect(),
+        };
+        let mut unsup: Vec<(String, CellRef)> = snap.unsupported.into_iter().map(|(s, c, _)| (s, c)).collect();
+        unsup.extend(snap.cycles);
+        self.apply_calc_results(snap.evaluated, unsup)?;
         Ok(report)
-    }
-
-    /// Return all formula cells (transitively) depending on `(sheet_name, a1)`.
-    pub fn dependents(&self, sheet_name: &str, a1: &str) -> Result<Vec<(String, String)>> {
-        let target = CellRef::parse(a1)?;
-        let formula_cells = self.collect_formula_cells()?;
-        let tables = self.tables()?;
-
-        let mut reverse: HashMap<(String, CellRef), Vec<(String, CellRef)>> = HashMap::new();
-        for (sheet, coord, formula) in &formula_cells {
-            if let Ok(ast) = parse_formula(formula) {
-                let mut preds = HashSet::new();
-                let mut visiting_names = HashSet::new();
-                collect_expr_deps(self, &ast, sheet, *coord, &tables, &mut visiting_names, &mut preds);
-                for p in preds { reverse.entry(p).or_default().push((sheet.clone(), *coord)); }
-            }
-        }
-
-        let mut visited: BTreeSet<(String, CellRef)> = BTreeSet::new();
-        let mut queue = vec![(sheet_name.to_string(), target)];
-        while let Some(cur) = queue.pop() {
-            if let Some(deps) = reverse.get(&cur) { for d in deps { if visited.insert(d.clone()) { queue.push(d.clone()); } } }
-        }
-
-        Ok(visited.into_iter().map(|(s, c)| (s, c.to_a1())).collect())
     }
 }

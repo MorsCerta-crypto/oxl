@@ -288,7 +288,7 @@ fn calc_engine_sum_if_sumifs_errors_cycles_and_unsupported() {
     wb.set_cell_formula("Sheet1", "G2", "=G1+1").unwrap();
 
     // Unsupported function propagation (H1 -> H2)
-    wb.set_cell_formula("Sheet1", "H1", "=XIRR(C2:C4, C2:C4)").unwrap();
+    wb.set_cell_formula("Sheet1", "H1", "=BESSELJ(C2, 1)").unwrap();
     wb.set_cell_formula("Sheet1", "H2", "=H1*2").unwrap();
 
     let report = wb.recalculate().unwrap();
@@ -527,4 +527,260 @@ fn classifies_custom_date_formats() {
     assert_eq!(classify_format_code("[$-407]dd.mm.yyyy hh:mm"), Some(DateFormatKind::DateTime));
     assert_eq!(classify_format_code(r#"#,##0.00 "EUR""#), None);
     assert_eq!(classify_format_code(r#"0.00 "days""#), None);
+}
+
+
+fn num_val(wb: &Workbook, sheet: &str, a1: &str) -> f64 {
+    match wb.get_cell(sheet, a1).unwrap().value { CellValue::Number(n) => n, other => panic!("{sheet}!{a1}: expected number, got {other:?}") }
+}
+
+fn assert_close(actual: f64, expected: f64, tol: f64) {
+    assert!((actual - expected).abs() <= tol, "expected {expected}, got {actual} (diff {})", (actual - expected).abs());
+}
+
+#[test]
+fn c1_rounding_dates_financial_lookup_conditional_arrays_and_text() {
+    let wb = Workbook::new().unwrap();
+    // Rounding & precision fixes
+    wb.set_cell_formula("Sheet1", "A1", "=ROUND(2.675, 2)").unwrap();
+    wb.set_cell_formula("Sheet1", "A2", "=ROUND(-2.675, 2)").unwrap();
+    wb.set_cell_formula("Sheet1", "A3", "=ROUND(1234.5, -2)").unwrap();
+    wb.set_cell_formula("Sheet1", "A4", "=ROUNDUP(3.141, 2)").unwrap();
+    wb.set_cell_formula("Sheet1", "A5", "=ROUNDDOWN(-3.149, 2)").unwrap();
+    wb.set_cell_formula("Sheet1", "A6", "=MROUND(10, 3)").unwrap();
+    wb.set_cell_formula("Sheet1", "A7", "=TRUNC(8.987, 1)").unwrap();
+    wb.set_cell_formula("Sheet1", "A8", "=CEILING(2.5, 1)").unwrap();
+    wb.set_cell_formula("Sheet1", "A9", "=FLOOR(-2.5, -1)").unwrap();
+    wb.set_cell_formula("Sheet1", "A10", "=CEILING.MATH(-5.5, 2, 1)").unwrap();
+    wb.set_cell_formula("Sheet1", "A11", "=FLOOR.MATH(-5.5, 2, 1)").unwrap();
+
+    // Dates & Workdays
+    wb.set_cell_formula("Sheet1", "B1", "=DATE(2025, 1, 31)").unwrap();
+    wb.set_cell_formula("Sheet1", "B2", "=YEAR(B1)").unwrap();
+    wb.set_cell_formula("Sheet1", "B3", "=MONTH(EDATE(B1, 1))").unwrap();
+    wb.set_cell_formula("Sheet1", "B4", "=DAY(EDATE(B1, 1))").unwrap();
+    wb.set_cell_formula("Sheet1", "B5", "=DAY(EOMONTH(DATE(2024, 2, 10), 0))").unwrap();
+    wb.set_cell_formula("Sheet1", "B6", "=DAYS(DATE(2025, 12, 31), DATE(2025, 1, 1))").unwrap();
+    wb.set_cell_formula("Sheet1", "B7", "=DATE(2025, 1, 6)").unwrap(); // holiday Monday
+    wb.set_cell_formula("Sheet1", "B8", "=WORKDAY(DATE(2025, 1, 3), 2, B7)").unwrap(); // Fri + 2 workdays skipping Mon -> Wed 2025-01-08
+    wb.set_cell_formula("Sheet1", "B9", "=NETWORKDAYS(DATE(2025, 1, 1), DATE(2025, 1, 10), B7)").unwrap(); // 8 weekdays - 1 holiday = 7
+
+    // Financial
+    wb.set_cell_formula("Sheet1", "C1", "=PMT(0.05/12, 360, 200000)").unwrap();
+    wb.set_cell_formula("Sheet1", "C2", "=PV(0.05/12, 360, C1)").unwrap();
+    wb.set_cell_formula("Sheet1", "C3", "=FV(0.06, 10, -1000, -5000)").unwrap();
+    wb.set_range("Sheet1", "D1:D4", vec![
+        vec![RangeCellInput::Value(CellValue::Number(-1000.0))],
+        vec![RangeCellInput::Value(CellValue::Number(300.0))],
+        vec![RangeCellInput::Value(CellValue::Number(420.0))],
+        vec![RangeCellInput::Value(CellValue::Number(680.0))],
+    ]).unwrap();
+    wb.set_cell_formula("Sheet1", "C4", "=NPV(0.1, D2:D4)+D1").unwrap();
+    wb.set_cell_formula("Sheet1", "C5", "=IRR(D1:D4)").unwrap();
+    wb.set_range("Sheet1", "E1:E4", vec![
+        vec![RangeCellInput::Formula("=DATE(2025,1,1)".into())],
+        vec![RangeCellInput::Formula("=DATE(2025,7,1)".into())],
+        vec![RangeCellInput::Formula("=DATE(2026,1,1)".into())],
+        vec![RangeCellInput::Formula("=DATE(2026,7,1)".into())],
+    ]).unwrap();
+    wb.set_cell_formula("Sheet1", "C6", "=XNPV(0.1, D1:D4, E1:E4)").unwrap();
+    wb.set_cell_formula("Sheet1", "C7", "=XIRR(D1:D4, E1:E4)").unwrap();
+
+    // Lookup, omitted args, broadcasting, conditional aggs, dynamic arrays, text
+    wb.add_sheet("Data").unwrap();
+    wb.set_range("Data", "A1:C5", vec![
+        vec![RangeCellInput::Value(CellValue::Text("Land".into())), RangeCellInput::Value(CellValue::Text("Code".into())), RangeCellInput::Value(CellValue::Text("Betrag".into()))],
+        vec![RangeCellInput::Value(CellValue::Text("DE".into())), RangeCellInput::Value(CellValue::Text("A-10".into())), RangeCellInput::Value(CellValue::Number(100.0))],
+        vec![RangeCellInput::Value(CellValue::Text("DE".into())), RangeCellInput::Value(CellValue::Text("A-20".into())), RangeCellInput::Value(CellValue::Number(250.0))],
+        vec![RangeCellInput::Value(CellValue::Text("AT".into())), RangeCellInput::Value(CellValue::Text("B-10".into())), RangeCellInput::Value(CellValue::Number(400.0))],
+        vec![RangeCellInput::Value(CellValue::Text("DE".into())), RangeCellInput::Value(CellValue::Text("A-30".into())), RangeCellInput::Value(CellValue::Number(50.0))],
+    ]).unwrap();
+    wb.set_cell_formula("Sheet1", "F1", r#"=SUMPRODUCT((Data!A2:A5="DE")*(Data!C2:C5))"#).unwrap();
+    wb.set_cell_formula("Sheet1", "F2", r#"=AVERAGEIFS(Data!C2:C5, Data!A2:A5, "DE", Data!B2:B5, "A-*")"#).unwrap();
+    wb.set_cell_formula("Sheet1", "F3", r#"=MINIFS(Data!C2:C5, Data!A2:A5, "DE")"#).unwrap();
+    wb.set_cell_formula("Sheet1", "F4", r#"=MAXIFS(Data!C2:C5, Data!A2:A5, "DE")"#).unwrap();
+    wb.set_cell_formula("Sheet1", "F5", r#"=XLOOKUP("A-2*", Data!B2:B5, Data!C2:C5, , 2)"#).unwrap();
+    wb.set_cell_formula("Sheet1", "F6", r#"=XMATCH("DE", Data!A2:A5, 0, -1)"#).unwrap();
+    wb.set_cell_formula("Sheet1", "F7", r#"=SUM(INDEX(Data!A2:C5, , 3))"#).unwrap();
+    wb.set_cell_formula("Sheet1", "F8", r#"=SUM(FILTER(Data!C2:C5, Data!A2:A5="DE"))"#).unwrap();
+    wb.set_cell_formula("Sheet1", "F9", r#"=INDEX(SORT(Data!A2:C5, 3, -1), 1, 1)"#).unwrap();
+    wb.set_cell_formula("Sheet1", "F10", r#"=COUNTA(UNIQUE(Data!A2:A5))"#).unwrap();
+    wb.set_cell_formula("Sheet1", "F11", r#"=NUMBERVALUE("1.234,56", ",", ".")"#).unwrap();
+    wb.set_cell_formula("Sheet1", "F12", "=TEXT(1234.5, \"#,##0.00\")").unwrap();
+    wb.set_cell_formula("Sheet1", "F13", r#"=TEXTJOIN("-", TRUE, "A", "", "B", "C")"#).unwrap();
+    wb.set_cell_formula("Sheet1", "F14", r#"=MID(SUBSTITUTE("DE-2025-2025", "2025", "2026", 2), 9, 4)"#).unwrap();
+
+    // SUBTOTAL (nested subtotal ignored) & AGGREGATE (ignore errors)
+    wb.set_cell_formula("Data", "C6", "=SUBTOTAL(9, C2:C5)").unwrap();
+    wb.set_cell_formula("Data", "C7", "=SUBTOTAL(9, C2:C6)").unwrap(); // must NOT double-count C6
+    wb.set_cell_formula("Data", "D2", "=10/0").unwrap();
+    wb.set_cell_value("Data", "D3", CellValue::Number(10.0)).unwrap();
+    wb.set_cell_value("Data", "D4", CellValue::Number(30.0)).unwrap();
+    wb.set_cell_value("Data", "D5", CellValue::Number(20.0)).unwrap();
+    wb.set_cell_formula("Data", "D6", "=AGGREGATE(9, 6, D2:D5)").unwrap();
+    wb.set_cell_formula("Data", "D7", "=AGGREGATE(14, 6, D2:D5, 2)").unwrap();
+
+    let rep = wb.recalculate().unwrap();
+    assert!(rep.unsupported.is_empty(), "unexpected unsupported: {:?}", rep.unsupported);
+    assert_close(num_val(&wb, "Sheet1", "A1"), 2.68, 1e-12);
+    assert_close(num_val(&wb, "Sheet1", "A2"), -2.68, 1e-12);
+    assert_close(num_val(&wb, "Sheet1", "A3"), 1200.0, 1e-12);
+    assert_close(num_val(&wb, "Sheet1", "A4"), 3.15, 1e-12);
+    assert_close(num_val(&wb, "Sheet1", "A5"), -3.14, 1e-12);
+    assert_close(num_val(&wb, "Sheet1", "A6"), 9.0, 1e-12);
+    assert_close(num_val(&wb, "Sheet1", "A7"), 8.9, 1e-12);
+    assert_close(num_val(&wb, "Sheet1", "A8"), 3.0, 1e-12);
+    assert_close(num_val(&wb, "Sheet1", "A9"), -2.0, 1e-12);
+    assert_close(num_val(&wb, "Sheet1", "A10"), -6.0, 1e-12);
+    assert_close(num_val(&wb, "Sheet1", "A11"), -4.0, 1e-12);
+
+    assert_close(num_val(&wb, "Sheet1", "B2"), 2025.0, 1e-12);
+    assert_close(num_val(&wb, "Sheet1", "B3"), 2.0, 1e-12);
+    assert_close(num_val(&wb, "Sheet1", "B4"), 28.0, 1e-12);
+    assert_close(num_val(&wb, "Sheet1", "B5"), 29.0, 1e-12);
+    assert_close(num_val(&wb, "Sheet1", "B6"), 364.0, 1e-12);
+    assert_eq!(oxl::date::serial_to_ymdhms(num_val(&wb, "Sheet1", "B8"), false), Some((2025, 1, 8, 0, 0, 0)));
+    assert_close(num_val(&wb, "Sheet1", "B9"), 7.0, 1e-12);
+
+    assert_close(num_val(&wb, "Sheet1", "C1"), -1073.6432460242795, 1e-6);
+    assert_close(num_val(&wb, "Sheet1", "C2"), 200000.0, 1e-4);
+    assert_close(num_val(&wb, "Sheet1", "C3"), 22135.03344314002, 1e-4);
+    assert_close(num_val(&wb, "Sheet1", "C4"), 130.72877535687447, 1e-6);
+    assert_close(num_val(&wb, "Sheet1", "C5"), 0.1634056224, 1e-5);
+    assert_close(num_val(&wb, "Sheet1", "C6"), 257.6131647526526, 1e-9);
+    assert_close(num_val(&wb, "Sheet1", "C7"), 0.35458439445658463, 1e-7);
+
+    assert_close(num_val(&wb, "Sheet1", "F1"), 400.0, 1e-9);
+    assert_close(num_val(&wb, "Sheet1", "F2"), 400.0 / 3.0, 1e-9);
+    assert_close(num_val(&wb, "Sheet1", "F3"), 50.0, 1e-9);
+    assert_close(num_val(&wb, "Sheet1", "F4"), 250.0, 1e-9);
+    assert_close(num_val(&wb, "Sheet1", "F5"), 250.0, 1e-9);
+    assert_close(num_val(&wb, "Sheet1", "F6"), 4.0, 1e-9);
+    assert_close(num_val(&wb, "Sheet1", "F7"), 800.0, 1e-9);
+    assert_close(num_val(&wb, "Sheet1", "F8"), 400.0, 1e-9);
+    assert_eq!(wb.get_cell("Sheet1", "F9").unwrap().value, CellValue::Text("AT".into()));
+    assert_close(num_val(&wb, "Sheet1", "F10"), 2.0, 1e-9);
+    assert_close(num_val(&wb, "Sheet1", "F11"), 1234.56, 1e-9);
+    assert_eq!(wb.get_cell("Sheet1", "F12").unwrap().value, CellValue::Text("1,234.50".into()));
+    assert_eq!(wb.get_cell("Sheet1", "F13").unwrap().value, CellValue::Text("A-B-C".into()));
+    assert_eq!(wb.get_cell("Sheet1", "F14").unwrap().value, CellValue::Text("2026".into()));
+    assert_close(num_val(&wb, "Data", "C6"), 800.0, 1e-9);
+    assert_close(num_val(&wb, "Data", "C7"), 800.0, 1e-9);
+    assert_close(num_val(&wb, "Data", "D6"), 60.0, 1e-9);
+    assert_close(num_val(&wb, "Data", "D7"), 20.0, 1e-9);
+}
+
+#[test]
+fn c2_audit_precedents_trace_and_enriched_compare() {
+    let wb = Workbook::new().unwrap();
+    wb.add_sheet("Inputs").unwrap();
+    wb.set_range("Inputs", "A1:B5", vec![
+        vec![RangeCellInput::Value(CellValue::Text("Qty".into())), RangeCellInput::Value(CellValue::Text("Price".into()))],
+        vec![RangeCellInput::Value(CellValue::Number(2.0)), RangeCellInput::Value(CellValue::Number(10.0))],
+        vec![RangeCellInput::Value(CellValue::Number(3.0)), RangeCellInput::Value(CellValue::Number(20.0))],
+        vec![RangeCellInput::Value(CellValue::Number(4.0)), RangeCellInput::Value(CellValue::Number(30.0))],
+        vec![RangeCellInput::Value(CellValue::Number(5.0)), RangeCellInput::Value(CellValue::Number(40.0))],
+    ]).unwrap();
+    wb.set_cell_formula("Inputs", "C2", "=A2*B2").unwrap();
+    wb.set_cell_formula("Inputs", "C3", "=A3*B3").unwrap();
+    wb.set_cell_value("Inputs", "C4", CellValue::Number(999.0)).unwrap(); // overwritten formula!
+    wb.set_cell_formula("Inputs", "C5", "=A5*B5").unwrap();
+    // Omitted adjacent numeric cell C5 in SUM(C2:C4), plus subtotal double-count in C7
+    wb.set_cell_formula("Inputs", "C6", "=SUM(C2:C4)").unwrap();
+    wb.set_cell_formula("Inputs", "C7", "=SUM(C2:C6)").unwrap();
+    // Cross-sheet summary + external link + unsupported impact
+    wb.set_cell_formula("Sheet1", "A1", "=Inputs!C6*1.19").unwrap();
+    wb.set_cell_formula("Sheet1", "B1", "=[1]External!A1").unwrap();
+    wb.set_cell_formula("Sheet1", "C1", "=BESSELJ(1, 1)").unwrap();
+    wb.set_cell_formula("Sheet1", "C2", "=C1*2").unwrap();
+    wb.recalculate().unwrap();
+
+    // Mutate input without recalculating -> creates stale mismatch detected non-destructively by audit()
+    let before = Workbook::from_bytes(wb.to_bytes().unwrap()).unwrap();
+    wb.set_cell_value("Inputs", "A2", CellValue::Number(10.0)).unwrap();
+
+    let preds = wb.precedents("Sheet1", "A1", true).unwrap();
+    assert!(preds.contains(&("Inputs".into(), "C6".into())));
+    assert!(preds.contains(&("Inputs".into(), "A2".into())));
+    let tr = wb.trace("Sheet1", "A1", 4).unwrap();
+    assert_eq!(tr.sheet, "Sheet1");
+    assert!(!tr.precedents.is_empty());
+
+    let audit = wb.audit().unwrap();
+    assert!(audit.stale_mismatches.iter().any(|m| m.sheet == "Inputs" && m.cell_ref == "C2" && (m.delta.unwrap() - 80.0).abs() < 1e-9));
+    assert!(audit.external_links.iter().any(|e| e.target.contains("[1]External!A1")));
+    assert!(audit.unsupported_impacts.iter().any(|u| u.cell_ref == "C1" && u.affected_dependents.contains(&("Sheet1".into(), "C2".into()))));
+    assert!(audit.formula_inconsistencies.iter().any(|f| f.sheet == "Inputs" && f.cell_ref == "C4" && f.expected_formula == "A4*B4"));
+    assert!(audit.sum_checks.iter().any(|s| s.cell_ref == "C6" && s.kind == "omitted_adjacent"));
+    assert!(audit.sum_checks.iter().any(|s| s.cell_ref == "C7" && s.kind == "double_counted_subtotal"));
+
+    // After recalculation, compare() classifies input vs formula_cascade with exact delta
+    wb.recalculate().unwrap();
+    let cmp = oxl::compare(&before, &wb).unwrap();
+    let a2 = cmp.cells.iter().find(|c| c.sheet == "Inputs" && c.cell_ref == "A2").unwrap();
+    assert_eq!(a2.role, "input");
+    assert_close(a2.delta.unwrap(), 8.0, 1e-9);
+    let c2 = cmp.cells.iter().find(|c| c.sheet == "Inputs" && c.cell_ref == "C2").unwrap();
+    assert_eq!(c2.role, "formula_cascade");
+    assert_close(c2.delta.unwrap(), 80.0, 1e-9);
+}
+
+#[test]
+fn c3_streaming_stats_columns_query_detect_tables_and_preview() {
+    let wb = Workbook::new().unwrap();
+    let mut rows = vec![vec![
+        RangeCellInput::Value(CellValue::Text("Land".into())),
+        RangeCellInput::Value(CellValue::Text("Kategorie".into())),
+        RangeCellInput::Value(CellValue::Text("Betrag".into())),
+    ]];
+    for i in 1..=500 {
+        if i == 250 {
+            rows.push(vec![
+                RangeCellInput::Value(CellValue::Text("Land".into())),
+                RangeCellInput::Value(CellValue::Text("Kategorie".into())),
+                RangeCellInput::Value(CellValue::Text("Betrag".into())),
+            ]);
+        } else {
+            rows.push(vec![
+                RangeCellInput::Value(CellValue::Text(if i % 2 == 0 { "DE" } else { "AT" }.into())),
+                RangeCellInput::Value(CellValue::Text(if i % 3 == 0 { "Cloud" } else { "Beratung" }.into())),
+                RangeCellInput::Value(CellValue::Number((i * 10) as f64)),
+            ]);
+        }
+    }
+    wb.set_range("Sheet1", &format!("A1:C{}", rows.len()), rows).unwrap();
+    // Roundtrip via bytes so streaming reads directly from untouched ZIP without DOM allocation!
+    let clean = Workbook::from_bytes(wb.to_bytes().unwrap()).unwrap();
+
+    let st = clean.sheet_stats("Sheet1").unwrap();
+    assert_eq!(st.rows, 501);
+    assert_eq!(st.cols, 3);
+    let betrag = st.columns.iter().find(|c| c.header.as_deref() == Some("Betrag")).unwrap();
+    assert_eq!(betrag.numeric_count, 499);
+    let expected_sum: f64 = (1..=500).filter(|&i| i != 250).map(|i| (i * 10) as f64).sum();
+    assert_close(betrag.sum.unwrap(), expected_sum, 1e-6);
+
+    let slice = clean.read_columns("Sheet1", &["Land".into(), "Betrag".into()], Some(10), Some(12)).unwrap();
+    assert_eq!(slice.rows.len(), 3);
+    assert_eq!(slice.rows[0].refs, vec!["Sheet1!A10", "Sheet1!C10"]);
+
+    let q = clean.query_sheet("Sheet1", oxl::QueryOptions {
+        filters: vec![oxl::QueryFilter { column: "Land".into(), op: "=".into(), value: CellValue::Text("DE".into()) }],
+        group_by: vec!["Kategorie".into()],
+        aggs: vec![oxl::QueryAgg { column: "Betrag".into(), op: "sum".into(), alias: Some("total".into()) }],
+        ..Default::default()
+    }).unwrap();
+    assert_eq!(q.columns, vec!["Kategorie", "total"]);
+    assert_eq!(q.rows.len(), 2);
+
+    let tables = clean.detect_tables("Sheet1").unwrap();
+    assert_eq!(tables.len(), 1);
+    assert_eq!(tables[0].repeated_header_rows, vec![251]);
+
+    let prev = clean.preview_grid("Sheet1", None, 5, 2).unwrap();
+    assert!(prev.truncated);
+    assert_eq!(prev.total_rows, 501);
+    assert_eq!(prev.total_cols, 3);
+    assert_eq!(prev.rows.len(), 5);
+    assert_eq!(prev.rows[0].len(), 2);
 }

@@ -684,47 +684,7 @@ impl Workbook {
             // Remove old `<v>` while preserving `<f>` and `s`!
             for v_id in tree.find_children_local(cid, "v") { tree.remove_node(v_id); }
 
-            match &val {
-                CellValue::Empty => { if let Some(el) = tree.element_mut(cid) { el.remove_attr("t"); } }
-                CellValue::Number(n) => {
-                    if let Some(el) = tree.element_mut(cid) { el.remove_attr("t"); }
-                    let v = tree.create_element("v", Vec::new())?;
-                    tree.set_text(v, format_number(*n))?;
-                    tree.insert_in_schema_order(cid, v);
-                }
-                CellValue::Date { year, month, day } => {
-                    let serial = date::ymdhms_to_serial(*year, *month, *day, 0, 0, 0, date_1904);
-                    if let Some(el) = tree.element_mut(cid) { el.remove_attr("t"); }
-                    let v = tree.create_element("v", Vec::new())?;
-                    tree.set_text(v, format_number(serial))?;
-                    tree.insert_in_schema_order(cid, v);
-                }
-                CellValue::DateTime { year, month, day, hour, minute, second } => {
-                    let serial = date::ymdhms_to_serial(*year, *month, *day, *hour, *minute, *second, date_1904);
-                    if let Some(el) = tree.element_mut(cid) { el.remove_attr("t"); }
-                    let v = tree.create_element("v", Vec::new())?;
-                    tree.set_text(v, format_number(serial))?;
-                    tree.insert_in_schema_order(cid, v);
-                }
-                CellValue::Text(s) => {
-                    if let Some(el) = tree.element_mut(cid) { el.set_attr("t", "str"); }
-                    let v = tree.create_element("v", Vec::new())?;
-                    tree.set_text(v, s.as_str())?;
-                    tree.insert_in_schema_order(cid, v);
-                }
-                CellValue::Bool(b) => {
-                    if let Some(el) = tree.element_mut(cid) { el.set_attr("t", "b"); }
-                    let v = tree.create_element("v", Vec::new())?;
-                    tree.set_text(v, if *b { "1" } else { "0" })?;
-                    tree.insert_in_schema_order(cid, v);
-                }
-                CellValue::Error(e) => {
-                    if let Some(el) = tree.element_mut(cid) { el.set_attr("t", "e"); }
-                    let v = tree.create_element("v", Vec::new())?;
-                    tree.set_text(v, e.as_str())?;
-                    tree.insert_in_schema_order(cid, v);
-                }
-            }
+            write_cell_v_node(tree, cid, &val, None, date_1904)?;
 
             g.unsupported_formulas.remove(&(sheet_name.clone(), coord));
             g.fresh_formulas.insert((sheet_name, coord));
@@ -740,6 +700,44 @@ impl Workbook {
             g.change_log.needs_recalc = true;
         }
         Ok(())
+    }
+
+    /// Return 1-based row numbers marked `hidden="1"` or `hidden="true"` on `sheet_name`.
+    pub(crate) fn hidden_rows(&self, sheet_name: &str) -> Result<HashSet<u32>> {
+        let mut g = self.inner.lock().unwrap();
+        let part = g.sheet_part(sheet_name)?.to_string();
+        let tree = g.package.xml(&part)?;
+        let mut hidden = HashSet::new();
+        let Some(root) = tree.root() else { return Ok(hidden); };
+        let Some(sd) = tree.find_child_local(root, "sheetData") else { return Ok(hidden); };
+        for row_id in tree.find_children_local(sd, "row") {
+            let Some(el) = tree.element(row_id) else { continue; };
+            if matches!(el.attr("hidden"), Some("1" | "true")) {
+                if let Some(rn) = el.attr("r").and_then(|r| r.parse::<u32>().ok()) { hidden.insert(rn); }
+            }
+        }
+        Ok(hidden)
+    }
+
+    /// Return raw worksheet XML bytes, raw SST bytes (or already-loaded SST entries),
+    /// style date map, and `date_1904` without parsing untouched sheets into an `XmlTree`.
+    pub(crate) fn stream_inputs(&self, sheet_name: &str) -> Result<(Vec<u8>, Option<Vec<u8>>, Option<Vec<String>>, StyleDateMap, bool)> {
+        let mut g = self.inner.lock().unwrap();
+        let part = g.sheet_part(sheet_name)?.to_string();
+        let sheet_bytes = g.package.read_raw(&part)?;
+        let (sst_bytes, sst_entries) = if let Some(ref cache) = g.sst {
+            (None, Some(cache.entries.clone()))
+        } else {
+            let wb_part = g.workbook_part.clone();
+            let rels = g.package.relationships(&wb_part)?;
+            let sp = rels.iter().find(|r| r.rel_type == schema::REL_SHARED_STRINGS)
+                .map(|r| package::resolve_target(&wb_part, &r.target)).filter(|p| g.package.has_part(p));
+            let raw = match sp { Some(p) => Some(g.package.read_raw(&p)?), None => None };
+            (raw, None)
+        };
+        let styles = g.ensure_style_dates_loaded()?.clone();
+        let date_1904 = g.date_1904;
+        Ok((sheet_bytes, sst_bytes, sst_entries, styles, date_1904))
     }
 
     /// Validate XML well-formedness, compiled SDK child-element ordering & required attributes,
@@ -1143,47 +1141,7 @@ impl WorkbookInner {
 
             for tag in ["f", "v", "is"] { let kids = tree.find_children_local(cell_id, tag); for k in kids { tree.remove_node(k); } }
 
-            match &value {
-                CellValue::Empty => { if let Some(el) = tree.element_mut(cell_id) { el.remove_attr("t"); } }
-                CellValue::Text(_) => {
-                    if let Some(el) = tree.element_mut(cell_id) { el.set_attr("t", "s"); }
-                    let v = tree.create_element("v", Vec::new())?;
-                    tree.set_text(v, sst_idx.unwrap().to_string())?;
-                    tree.insert_in_schema_order(cell_id, v);
-                }
-                CellValue::Number(n) => {
-                    if let Some(el) = tree.element_mut(cell_id) { el.remove_attr("t"); }
-                    let v = tree.create_element("v", Vec::new())?;
-                    tree.set_text(v, format_number(*n))?;
-                    tree.insert_in_schema_order(cell_id, v);
-                }
-                CellValue::Date { year, month, day } => {
-                    let serial = date::ymdhms_to_serial(*year, *month, *day, 0, 0, 0, date_1904);
-                    if let Some(el) = tree.element_mut(cell_id) { el.remove_attr("t"); }
-                    let v = tree.create_element("v", Vec::new())?;
-                    tree.set_text(v, format_number(serial))?;
-                    tree.insert_in_schema_order(cell_id, v);
-                }
-                CellValue::DateTime { year, month, day, hour, minute, second } => {
-                    let serial = date::ymdhms_to_serial(*year, *month, *day, *hour, *minute, *second, date_1904);
-                    if let Some(el) = tree.element_mut(cell_id) { el.remove_attr("t"); }
-                    let v = tree.create_element("v", Vec::new())?;
-                    tree.set_text(v, format_number(serial))?;
-                    tree.insert_in_schema_order(cell_id, v);
-                }
-                CellValue::Bool(b) => {
-                    if let Some(el) = tree.element_mut(cell_id) { el.set_attr("t", "b"); }
-                    let v = tree.create_element("v", Vec::new())?;
-                    tree.set_text(v, if *b { "1" } else { "0" })?;
-                    tree.insert_in_schema_order(cell_id, v);
-                }
-                CellValue::Error(e) => {
-                    if let Some(el) = tree.element_mut(cell_id) { el.set_attr("t", "e"); }
-                    let v = tree.create_element("v", Vec::new())?;
-                    tree.set_text(v, e.as_str())?;
-                    tree.insert_in_schema_order(cell_id, v);
-                }
-            }
+            write_cell_v_node(tree, cell_id, &value, sst_idx, date_1904)?;
 
             expand_sheet_dimension(tree, coord)?;
         }
@@ -1483,12 +1441,38 @@ fn needs_xml_space_preserve(s: &str) -> bool {
     s.starts_with(char::is_whitespace) || s.ends_with(char::is_whitespace) || s.contains('\n') || s.contains('\r') || s.contains('\t')
 }
 
-fn format_number(n: f64) -> String { if n.fract() == 0.0 && n.abs() < 1e15 { format!("{}", n as i64) } else { format!("{n}") } }
+pub(crate) fn format_number(n: f64) -> String { if n.fract() == 0.0 && n.abs() < 1e15 { format!("{}", n as i64) } else { format!("{n}") } }
 
 fn validate_sheet_name(name: &str) -> Result<()> {
     if name.is_empty() || name.chars().count() > 31 { return Err(OxlError::InvalidRef(format!("sheet name '{name}' must be 1..=31 characters"))); }
     if name.chars().any(|c| matches!(c, ':' | '\\' | '/' | '?' | '*' | '[' | ']')) {
         return Err(OxlError::InvalidRef(format!("sheet name '{name}' contains forbidden characters")));
+    }
+    Ok(())
+}
+
+fn write_cell_v_node(tree: &mut XmlTree, cid: NodeId, val: &CellValue, sst_idx: Option<usize>, date_1904: bool) -> Result<()> {
+    let (t_attr, text): (Option<&str>, Option<String>) = match val {
+        CellValue::Empty => (None, None),
+        CellValue::Number(n) => (None, Some(format_number(*n))),
+        CellValue::Date { year, month, day } => (None, Some(format_number(date::ymdhms_to_serial(*year, *month, *day, 0, 0, 0, date_1904)))),
+        CellValue::DateTime { year, month, day, hour, minute, second } => {
+            (None, Some(format_number(date::ymdhms_to_serial(*year, *month, *day, *hour, *minute, *second, date_1904))))
+        }
+        CellValue::Text(s) => match sst_idx {
+            Some(idx) => (Some("s"), Some(idx.to_string())),
+            None => (Some("str"), Some(s.clone())),
+        },
+        CellValue::Bool(b) => (Some("b"), Some(if *b { "1" } else { "0" }.into())),
+        CellValue::Error(e) => (Some("e"), Some(e.clone())),
+    };
+    if let Some(el) = tree.element_mut(cid) {
+        if let Some(t) = t_attr { el.set_attr("t", t); } else { el.remove_attr("t"); }
+    }
+    if let Some(txt) = text {
+        let v = tree.create_element("v", Vec::new())?;
+        tree.set_text(v, txt)?;
+        tree.insert_in_schema_order(cid, v);
     }
     Ok(())
 }

@@ -51,7 +51,7 @@ use crate::workbook::{CellValue, Workbook};
 use std::collections::BTreeMap;
 
 /// Cell-level difference between two workbooks.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CompareCellDiff {
     pub sheet: String,
     pub cell_ref: String,
@@ -60,6 +60,8 @@ pub struct CompareCellDiff {
     pub new_value: Option<String>,
     pub old_formula: Option<String>,
     pub new_formula: Option<String>,
+    pub delta: Option<f64>,
+    pub role: String, // "input" | "formula_changed" | "formula_cascade"
 }
 
 /// Table-level difference between two workbooks.
@@ -106,16 +108,18 @@ pub fn compare(before: &Workbook, after: &Workbook) -> Result<CompareReport> {
                 else if old.formula != new.formula && old_val != new_val { "formula+value" }
                 else if old.formula != new.formula { "formula" }
                 else { "value" };
+                let delta = match (&old.value, &new.value) { (CellValue::Number(a), CellValue::Number(b)) => Some(b - a), _ => None };
                 cells.push(CompareCellDiff { sheet: sheet.clone(), cell_ref: coord.to_a1(), kind: kind.into(), old_value: old_val, new_value: new_val,
-                    old_formula: old.formula, new_formula: new.formula });
+                    old_formula: old.formula, new_formula: new.formula, delta, role: "input".into() });
             }
         } else {
             for coord in after.occupied_cells(sheet)? {
                 let new = after.get_cell_by_ref(sheet, coord)?;
                 let new_val = new.value.as_display_string();
                 if new_val.is_none() && new.formula.is_none() { continue; }
+                let delta = match new.value { CellValue::Number(n) => Some(n), _ => None };
                 cells.push(CompareCellDiff { sheet: sheet.clone(), cell_ref: coord.to_a1(), kind: "added".into(), old_value: None, new_value: new_val,
-                    old_formula: None, new_formula: new.formula });
+                    old_formula: None, new_formula: new.formula, delta, role: "input".into() });
             }
         }
     }
@@ -136,6 +140,19 @@ pub fn compare(before: &Workbook, after: &Workbook) -> Result<CompareReport> {
     for (name, (sheet, old_ref)) in &b_tables {
         if !a_tables.contains_key(name) {
             tables.push(CompareTableDiff { table: name.clone(), sheet: sheet.clone(), kind: "removed".into(), old_ref: Some(old_ref.clone()), new_ref: None });
+        }
+    }
+
+    let graph = crate::audit::FormulaGraph::build(after)?;
+    let changed_set: std::collections::HashSet<(String, CellRef)> = cells.iter()
+        .filter_map(|c| CellRef::parse(&c.cell_ref).ok().map(|cr| (c.sheet.clone(), cr))).collect();
+    for c in &mut cells {
+        if c.old_formula != c.new_formula { c.role = "formula_changed".into(); }
+        else if c.new_formula.is_some() {
+            let is_cascade = CellRef::parse(&c.cell_ref).ok()
+                .and_then(|cr| graph.forward.get(&(c.sheet.clone(), cr)))
+                .is_some_and(|preds| preds.iter().any(|p| changed_set.contains(p)));
+            c.role = if is_cascade { "formula_cascade".into() } else { "input".into() };
         }
     }
 

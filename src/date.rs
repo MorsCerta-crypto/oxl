@@ -124,7 +124,7 @@ pub fn ymdhms_to_serial(year: i32, month: u8, day: u8, hour: u8, minute: u8, sec
 }
 
 /// Howard Hinnant's civil-from-days algorithm (days since 1970-01-01 -> `(Y, M, D)`).
-fn civil_from_days(z: i64) -> (i32, u8, u8) {
+pub(crate) fn civil_from_days(z: i64) -> (i32, u8, u8) {
     let z = z + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -139,7 +139,7 @@ fn civil_from_days(z: i64) -> (i32, u8, u8) {
 }
 
 /// Howard Hinnant's days-from-civil algorithm (`(Y, M, D)` -> days since 1970-01-01).
-fn days_from_civil(y: i32, m: u8, d: u8) -> i64 {
+pub(crate) fn days_from_civil(y: i32, m: u8, d: u8) -> i64 {
     let y = y as i64 - if m <= 2 { 1 } else { 0 };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = (y - era * 400) as u64;
@@ -149,3 +149,27 @@ fn days_from_civil(y: i32, m: u8, d: u8) -> i64 {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe as i64 - 719_468
 }
+
+pub(crate) fn is_leap_year(y: i32) -> bool { (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 }
+
+pub(crate) fn days_in_month(y: i32, m: u8) -> u8 {
+    match m { 1 | 3 | 5 | 7 | 8 | 10 | 12 => 31, 4 | 6 | 9 | 11 => 30, 2 => if is_leap_year(y) { 29 } else { 28 }, _ => 30 }
+}
+
+pub(crate) fn serial_to_unix_days(serial: f64, date_1904: bool) -> Option<i64> {
+    if !serial.is_finite() || serial < 0.0 { return None; }
+    let whole = serial.floor() as i64;
+    Some(if date_1904 { EPOCH_1904_DAYS + whole } else { EPOCH_1900_SHIFTED_DAYS + whole + if whole <= 59 { 1 } else { 0 } })
+}
+
+pub(crate) fn unix_days_to_serial(unix_days: i64, date_1904: bool) -> f64 {
+    let days = if date_1904 { unix_days - EPOCH_1904_DAYS } else {
+        let mut s = unix_days - EPOCH_1900_SHIFTED_DAYS;
+        if s <= 60 { s -= 1; }
+        s
+    };
+    days as f64
+}
+
+/// Weekday index with Monday=0 .. Friday=4, Saturday=5, Sunday=6.
+pub(crate) fn weekday_mon0(unix_days: i64) -> u8 { (unix_days + 3).rem_euclid(7) as u8 }

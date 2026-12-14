@@ -88,6 +88,15 @@ class Cell:
         "All formula cells `(sheet, ref)` transitively depending on this cell."
         return self._native.dependents(self._sheet, self.ref)
 
+    @property
+    def precedents(self) -> list[_FormulaCell]:
+        "All input cells `(sheet, ref)` transitively feeding this cell."
+        return self._native.precedents(self._sheet, self.ref)
+
+    def trace(self, *, max_depth: int = 8) -> dict[str, Any]:
+        "Trace this cell's inputs recursively across sheets."
+        return self._native.trace(self._sheet, self.ref, max_depth)
+
     def __repr__(self) -> str:
         info = self._info()
         if info["formula"] is not None:
@@ -159,26 +168,39 @@ class Sheet:
         "Clear cell values and formulas in `ref` (single cell or A1:D10 range), preserving styles."
         return self._native.clear_range(self.name, ref)
 
+    def stats(self) -> dict[str, Any]:
+        "Stream exact row/column counts, formula counts, and per-column control sums."
+        return self._native.sheet_stats(self.name)
+
+    def read_columns(self, cols: list[str], *, row_start: int | None = None, row_end: int | None = None) -> dict[str, Any]:
+        "Stream-read specific columns (letters or first-row header names) with cell provenance."
+        return self._native.read_columns(self.name, list(cols), row_start, row_end)
+
+    def query(self, *, region: str | None = None, select: list[str] | None = None, filters: list[tuple] | None = None,
+        group_by: list[str] | None = None, aggs: list[dict] | None = None, limit: int | None = None, offset: int = 0) -> dict[str, Any]:
+        "Filter, project, and aggregate rows in Rust with cell-level provenance."
+        return self._native.query_sheet(self.name, region, select, filters, group_by, aggs, limit, offset)
+
+    def detect_tables(self) -> list[dict]:
+        "Detect contiguous data tables and repeated header rows via streaming XML."
+        return self._native.detect_tables(self.name)
+
     def to_markdown(self, ref: str | None = None, *, max_rows: int = 30, max_cols: int = 15, formulas: bool = False) -> str:
-        "Render `ref` (or the sheet's used range, bounded by `max_rows`x`max_cols`) as a compact Markdown table."
-        target = ref or self.dimension
-        if not target: return f"*(empty sheet {self.name!r})*"
-        if ":" not in target: target = f"{target}:{target}"
-        grid = self._native.get_range(self.name, target)
-        total_r, total_c = len(grid), (len(grid[0]) if grid else 0)
-        grid = [row[:max_cols] for row in grid[:max_rows]]
-        if not grid or not grid[0]: return f"*(empty range {target})*"
+        "Render `ref` (or the sheet's used range, bounded in Rust before reading) as a compact Markdown table."
+        preview = self._native.preview_grid(self.name, ref, max_rows, max_cols)
+        grid, target = preview["rows"], preview["target_ref"]
+        if not grid or not grid[0]: return f"*(empty sheet {self.name!r})*" if ref is None else f"*(empty range {ref})*"
+        total_r, total_c = preview["total_rows"], preview["total_cols"]
         def _fmt(c: dict[str, Any]) -> str:
             val = c["formula"] if (formulas and c["formula"]) else c["value"]
-            if val is None: return ""
-            return str(val).replace("|", r"\|").replace("\n", " ")
+            return "" if val is None else str(val).replace("|", r"\|").replace("\n", " ")
         col_letters = ["".join(ch for ch in c["ref"] if ch.isalpha()) for c in grid[0]]
         lines = ["| Row | " + " | ".join(col_letters) + " |", "|---:|" + "|".join(["---"] * len(col_letters)) + "|"]
         for row in grid:
             rnum = "".join(ch for ch in row[0]["ref"] if ch.isdigit())
             lines.append(f"| {rnum} | " + " | ".join(_fmt(c) for c in row) + " |")
-        if total_r > max_rows or total_c > max_cols:
-            lines.append(f"\n*(showing {len(grid)}/{total_r} rows, {len(grid[0])}/{total_c} cols of `{target}`)*")
+        if preview["truncated"]:
+            lines.append(f"\n*(truncated preview: showing {len(grid)}/{total_r} rows, {len(grid[0])}/{total_c} cols of `{target}`)*")
         return "\n".join(lines)
 
     def __repr__(self) -> str:
@@ -310,9 +332,21 @@ class Workbook:
         "Evaluate supported formulas in-process and write updated `<v>` caches back into the XML tree."
         return self._native.recalculate()
 
-    def dependents(self, sheet: str, ref: str) -> list[_FormulaCell]:
-        "Return all formula cells `(sheet, ref)` transitively depending on `sheet!ref`."
-        return self._native.dependents(sheet, ref)
+    def dependents(self, sheet: str, ref: str, *, recursive: bool = True) -> list[_FormulaCell]:
+        "Return formula cells `(sheet, ref)` depending on `sheet!ref`."
+        return self._native.dependents(sheet, ref, recursive)
+
+    def precedents(self, sheet: str, ref: str, *, recursive: bool = True) -> list[_FormulaCell]:
+        "Return input cells `(sheet, ref)` referenced by `sheet!ref`."
+        return self._native.precedents(sheet, ref, recursive)
+
+    def trace(self, sheet: str, ref: str, *, max_depth: int = 8) -> dict[str, Any]:
+        "Trace formula inputs recursively across sheets up to `max_depth`."
+        return self._native.trace(sheet, ref, max_depth)
+
+    def audit(self) -> dict[str, Any]:
+        "Non-destructively audit cached vs. recomputed formulas, errors, external links, inconsistencies, and sum checks."
+        return self._native.audit()
 
     def add_sheet(self, name: str) -> Sheet:
         "Add a blank worksheet `name` and return its `Sheet` view."

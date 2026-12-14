@@ -196,7 +196,7 @@ def test_block_range_write_and_calc_engine_features() -> None:
     sh["F3"] = "=IFERROR(F1, 42)"
     sh["G1"] = "=G2+1"
     sh["G2"] = "=G1+1"
-    sh["H1"] = "=XIRR(C2:C4, C2:C4)"
+    sh["H1"] = "=BESSELJ(C2, 1)"
     sh["H2"] = "=H1+1"
 
     # Shape mismatch must raise ValueError cleanly
@@ -402,3 +402,53 @@ def test_compare_and_sheet_ops():
     assert "Sheet1" in ov and "600000" in ov
     assert "| Row | A | B | C |" in wb2["Sheet1"].to_markdown()
     assert oxl.skill.__doc__ and "compare(before, after)" in oxl.skill.__doc__
+
+
+
+def test_paket_c_formulas_audit_and_large_streaming():
+    from oxl import compare
+    wb = Workbook.new()
+    sh = wb["Sheet1"]
+    sh["A1:C5"] = [["Land", "Code", "Betrag"], ["DE", "A-10", 100], ["DE", "A-20", 250], ["AT", "B-10", 400], ["DE", "A-30", 50]]
+    sh["E1"] = "=ROUND(2.675, 2)"
+    sh["E2"] = '=SUMPRODUCT((A2:A5="DE")*(C2:C5))'
+    sh["E3"] = '=XLOOKUP("A-2*", B2:B5, C2:C5, , 2)'
+    sh["E4"] = '=SUM(FILTER(C2:C5, A2:A5="DE"))'
+    sh["E5"] = '=NUMBERVALUE("1.234,56", ",", ".")'
+    sh["E6"] = "=BESSELJ(1, 1)"
+    sh["E7"] = "=E6*2"
+    wb.recalculate()
+    assert sh["E1"].value == 2.68
+    assert sh["E2"].value == 400
+    assert sh["E3"].value == 250
+    assert sh["E4"].value == 400
+    assert sh["E5"].value == 1234.56
+
+    before = wb.to_bytes()
+    sh["C2"] = 150
+    audit = wb.audit()
+    assert any(m["ref"] == "E2" and abs(m["delta"] - 50) < 1e-9 for m in audit["stale_mismatches"])
+    assert any(u["ref"] == "E6" and ("Sheet1", "E7") in u["affected_dependents"] for u in audit["unsupported_impacts"])
+    assert ("Sheet1", "C2") in sh["E2"].precedents
+    assert sh["E2"].trace()["precedents"]
+
+    wb.recalculate()
+    diff = compare(before, wb)
+    by_ref = {(c["sheet"], c["ref"]): c for c in diff["cells"]}
+    assert by_ref[("Sheet1", "C2")]["role"] == "input"
+    assert by_ref[("Sheet1", "C2")]["delta"] == 50
+    assert by_ref[("Sheet1", "E2")]["role"] == "formula_cascade"
+    assert by_ref[("Sheet1", "E2")]["delta"] == 50
+
+    clean = Workbook.from_bytes(wb.to_bytes())
+    st = clean["Sheet1"].stats()
+    assert st["rows"] == 7 and st["formula_cells"] == 7
+    sl = clean["Sheet1"].read_columns(["Land", "Betrag"], row_start=2, row_end=4)
+    assert len(sl["rows"]) == 3 and sl["rows"][0]["refs"] == ["Sheet1!A2", "Sheet1!C2"]
+    q = clean["Sheet1"].query(region="A1:C5", filters=[("Land", "=", "DE")], group_by=["Land"],
+        aggs=[dict(column="Betrag", op="sum", alias="sum_de")])
+    assert q["rows"][0]["values"] == ["DE", 450]
+    tables = clean["Sheet1"].detect_tables()
+    assert tables and tables[0]["ref"] == "A1:C5"
+    md = clean["Sheet1"].to_markdown(max_rows=3, max_cols=2)
+    assert "truncated preview: showing 3/7 rows, 2/5 cols" in md
