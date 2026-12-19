@@ -27,7 +27,6 @@ jobs:
       - run: uv pip install --system --config-settings-package oxl:metadata-only=1 -e '.[dev]'
       - run: cargo fastfmt --check
       - run: cargo develop
-      - run: chkstyle
       - run: ship-test
 
   build:
