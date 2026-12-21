@@ -7,7 +7,7 @@ name = "oxl"
 dynamic = ["version"]
 description = "Minimal, preservation-first Excel (.xlsx) library in Rust with thin Python bindings"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = "Apache-2.0"
 authors = [{ name = "Konrad", email = "62557233+MorsCerta-crypto@users.noreply.github.com" }]
 classifiers = [
