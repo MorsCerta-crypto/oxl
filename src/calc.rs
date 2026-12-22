@@ -146,6 +146,7 @@ enum Tok {
     Comma,
     Colon,
     Bang,
+    Hash,
     Eof,
 }
 
@@ -280,15 +281,22 @@ fn tokenize(input: &str) -> std::result::Result<Vec<Tok>, String> {
                 out.push(Tok::Bracket(content));
             }
             '#' => {
-                let start = i;
-                i += 1;
-                while i < chars.len() && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '/' | '!' | '?' | '_')) {
-                    let c = chars[i];
+                // Distinguish spill suffix `#` (e.g. `A1#`) from error literals (`#REF!`, `#N/A`, ...).
+                let next_is_err = i + 1 < chars.len() && chars[i + 1].is_ascii_alphabetic();
+                if !next_is_err {
+                    out.push(Tok::Hash);
                     i += 1;
-                    if c == '!' || c == '?' { break; }
+                } else {
+                    let start = i;
+                    i += 1;
+                    while i < chars.len() && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '/' | '!' | '?' | '_')) {
+                        let c = chars[i];
+                        i += 1;
+                        if c == '!' || c == '?' { break; }
+                    }
+                    let err: String = chars[start..i].iter().collect();
+                    out.push(Tok::Error(err));
                 }
-                let err: String = chars[start..i].iter().collect();
-                out.push(Tok::Error(err));
             }
             c if c.is_ascii_digit() || (c == '.' && i + 1 < chars.len() && chars[i + 1].is_ascii_digit()) => {
                 let start = i;
@@ -334,9 +342,8 @@ impl Parser {
         let mut lhs = self.parse_prefix()?;
 
         loop {
-            if matches!(self.peek(), Tok::Percent) {
-                self.bump();
-                lhs = Expr::Unary { op: UnaryOp::Percent, expr: Box::new(lhs) };
+            if matches!(self.peek(), Tok::Percent | Tok::Hash) {
+                if matches!(self.bump(), Tok::Percent) { lhs = Expr::Unary { op: UnaryOp::Percent, expr: Box::new(lhs) }; }
                 continue;
             }
 
@@ -497,6 +504,44 @@ fn parse_structured_ref(table: Option<String>, raw_inside: &str) -> std::result:
     Ok(Expr::TableRef { table, column: col, this_row: false })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormulaToken { pub kind: String, pub value: String }
+
+/// Tokenize and syntax-check an Excel formula (including spill `#` suffix).
+pub fn parse_formula_tokens(formula: &str) -> std::result::Result<Vec<FormulaToken>, String> {
+    let toks = tokenize(formula)?;
+    let mut parser = Parser::new(toks.clone());
+    let _ = parser.parse_expr(0)?;
+    if !matches!(parser.peek(), Tok::Eof) { return Err(format!("trailing tokens starting at {:?}", parser.peek())); }
+    let mut out = Vec::with_capacity(toks.len());
+    for t in toks {
+        if matches!(t, Tok::Eof) { break; }
+        let (kind, value) = match t {
+            Tok::Number(n) => ("number", format!("{n}")), Tok::Text(s) => ("text", s), Tok::Ident(s) => ("ident", s), Tok::QuotedSheet(s) => ("sheet", s),
+            Tok::Error(s) => ("error", s), Tok::Bracket(s) => ("bracket", s), Tok::Plus => ("op", "+".into()), Tok::Minus => ("op", "-".into()),
+            Tok::Star => ("op", "*".into()), Tok::Slash => ("op", "/".into()), Tok::Caret => ("op", "^".into()), Tok::Amp => ("op", "&".into()),
+            Tok::Percent => ("op", "%".into()), Tok::Eq => ("op", "=".into()), Tok::Ne => ("op", "<>".into()), Tok::Lt => ("op", "<".into()),
+            Tok::Le => ("op", "<=".into()), Tok::Gt => ("op", ">".into()), Tok::Ge => ("op", ">=".into()), Tok::LParen => ("paren", "(".into()),
+            Tok::RParen => ("paren", ")".into()), Tok::Comma => ("sep", ",".into()), Tok::Colon => ("sep", ":".into()), Tok::Bang => ("sep", "!".into()),
+            Tok::Hash => ("spill", "#".into()), Tok::Eof => unreachable!()
+        };
+        out.push(FormulaToken { kind: kind.into(), value });
+    }
+    Ok(out)
+}
+
+/// Translate relative cell references in `formula` from `origin` (e.g. `B2`) to `target` (e.g. `D5`).
+pub fn translate_formula(formula: &str, origin: &str, target: &str) -> Result<String> {
+    let o = CellRef::parse(origin)?;
+    let t = CellRef::parse(target)?;
+    let drow = t.row as i64 - o.row as i64;
+    let dcol = t.col as i64 - o.col as i64;
+    let has_eq = formula.trim_start().starts_with('=');
+    let body = formula.trim_start().strip_prefix('=').unwrap_or(formula);
+    let shifted = crate::workbook::shift_a1_formula(body, drow, dcol);
+    Ok(if has_eq { format!("={shifted}") } else { shifted })
+}
+
 pub(crate) fn parse_formula(formula: &str) -> std::result::Result<Expr, String> {
     let toks = tokenize(formula)?;
     let mut parser = Parser::new(toks);
@@ -510,15 +555,16 @@ pub(crate) fn parse_formula(formula: &str) -> std::result::Result<Expr, String> 
 // ---------------------------------------------------------------------------
 
 struct Evaluator<'a> {
-    wb: &'a Workbook, date_1904: bool, tables: Vec<TableMeta>, formulas: HashMap<(String, CellRef), String>, memo: HashMap<(String, CellRef), EvalValue>,
-    visiting: HashSet<(String, CellRef)>, visiting_names: HashSet<String>, hidden_cache: HashMap<String, HashSet<u32>>
+    wb: &'a Workbook, date_1904: bool, fixed_now: Option<f64>, tables: Vec<TableMeta>, formulas: HashMap<(String, CellRef), String>,
+    memo: HashMap<(String, CellRef), EvalValue>, visiting: HashSet<(String, CellRef)>, visiting_names: HashSet<String>,
+    hidden_cache: HashMap<String, HashSet<u32>>
 }
 
 impl<'a> Evaluator<'a> {
-    fn new(wb: &'a Workbook, formula_cells: &[(String, CellRef, String)]) -> Result<Self> {
+    fn new(wb: &'a Workbook, formula_cells: &[(String, CellRef, String)], fixed_now: Option<f64>) -> Result<Self> {
         let mut formulas = HashMap::with_capacity(formula_cells.len());
         for (sheet, coord, f) in formula_cells { formulas.insert((sheet.clone(), *coord), f.clone()); }
-        Ok(Self { wb, date_1904: wb.is_date_1904(), tables: wb.tables()?, formulas, memo: HashMap::new(), visiting: HashSet::new(),
+        Ok(Self { wb, date_1904: wb.is_date_1904(), fixed_now, tables: wb.tables()?, formulas, memo: HashMap::new(), visiting: HashSet::new(),
             visiting_names: HashSet::new(), hidden_cache: HashMap::new() })
     }
 
@@ -629,6 +675,34 @@ impl<'a> Evaluator<'a> {
                     Ok(false) => { if let Some(else_expr) = args.get(2) { self.eval_expr(else_expr, sheet, cell) } else { EvalValue::Bool(false) } } Err(e) => e
                 }
             }
+            "IFS" => {
+                if args.len() < 2 || args.len() % 2 != 0 { return EvalValue::Error("#VALUE!".into()); }
+                let mut i = 0;
+                while i + 1 < args.len() {
+                    let cond = self.eval_expr(&args[i], sheet, cell);
+                    match cond.to_bool() { Ok(true) => return self.eval_expr(&args[i + 1], sheet, cell), Ok(false) => i += 2, Err(e) => return e }
+                }
+                EvalValue::Error("#N/A".into())
+            }
+            "SWITCH" => {
+                if args.len() < 3 { return EvalValue::Error("#VALUE!".into()); }
+                let expr_val = self.eval_expr(&args[0], sheet, cell);
+                if matches!(expr_val, EvalValue::Error(_) | EvalValue::Cycle | EvalValue::Unsupported(_)) { return expr_val; }
+                let mut i = 1;
+                while i + 1 < args.len() {
+                    let case_val = self.eval_expr(&args[i], sheet, cell);
+                    if compare_excel(&expr_val, &case_val) == 0 { return self.eval_expr(&args[i + 1], sheet, cell); }
+                    i += 2;
+                }
+                if i < args.len() { self.eval_expr(&args[i], sheet, cell) } else { EvalValue::Error("#N/A".into()) }
+            }
+            "CHOOSE" => {
+                if args.len() < 2 { return EvalValue::Error("#VALUE!".into()); }
+                let idx_val = self.eval_expr(&args[0], sheet, cell);
+                let idx = match idx_val.to_number() { Ok(n) => n.trunc() as i64, Err(e) => return e };
+                if idx < 1 || idx as usize >= args.len() { return EvalValue::Error("#VALUE!".into()); }
+                self.eval_expr(&args[idx as usize], sheet, cell)
+            }
             "IFERROR" => {
                 if args.len() != 2 { return EvalValue::Error("#VALUE!".into()); }
                 let v = self.eval_expr(&args[0], sheet, cell);
@@ -638,6 +712,34 @@ impl<'a> Evaluator<'a> {
                 if args.len() != 2 { return EvalValue::Error("#VALUE!".into()); }
                 let v = self.eval_expr(&args[0], sheet, cell);
                 match v { EvalValue::Error(ref code) if code.eq_ignore_ascii_case("#N/A") => self.eval_expr(&args[1], sheet, cell), other => other }
+            }
+            "ROW" => {
+                if args.is_empty() { return EvalValue::Number(cell.row as f64); }
+                match &args[0] {
+                    Expr::Cell { coord, .. } => EvalValue::Number(coord.row as f64), Expr::Range { range, .. } => EvalValue::Number(range.start.row as f64),
+                    _ => EvalValue::Error("#VALUE!".into())
+                }
+            }
+            "COLUMN" => {
+                if args.is_empty() { return EvalValue::Number(cell.col as f64); }
+                match &args[0] {
+                    Expr::Cell { coord, .. } => EvalValue::Number(coord.col as f64), Expr::Range { range, .. } => EvalValue::Number(range.start.col as f64),
+                    _ => EvalValue::Error("#VALUE!".into())
+                }
+            }
+            "TODAY" => {
+                let serial = self.fixed_now.unwrap_or_else(|| {
+                    let (y, m, d, _, _, _) = date::current_utc_ymdhms();
+                    date::ymdhms_to_serial(y, m, d, 0, 0, 0, self.date_1904)
+                });
+                EvalValue::Number(serial.floor())
+            }
+            "NOW" => {
+                let serial = self.fixed_now.unwrap_or_else(|| {
+                    let (y, m, d, h, mi, s) = date::current_utc_ymdhms();
+                    date::ymdhms_to_serial(y, m, d, h, mi, s, self.date_1904)
+                });
+                EvalValue::Number(serial)
             }
             "SUBTOTAL" => self.eval_subtotal(args, sheet, cell),
             "AGGREGATE" => self.eval_aggregate(args, sheet, cell),
@@ -938,8 +1040,98 @@ fn dispatch_eager_function(name: &str, args: &[EvalValue], date_1904: bool) -> E
         },
         "ISBLANK" => EvalValue::Bool(matches!(args.first().map(EvalValue::as_scalar), Some(EvalValue::Empty))),
         "ISERROR" => EvalValue::Bool(matches!(args.first().map(EvalValue::as_scalar), Some(EvalValue::Error(_)))),
+        "ISNA" => EvalValue::Bool(matches!(args.first().map(EvalValue::as_scalar), Some(EvalValue::Error(ref e)) if e.eq_ignore_ascii_case("#N/A"))),
+        "ISERR" => EvalValue::Bool(matches!(args.first().map(EvalValue::as_scalar), Some(EvalValue::Error(ref e)) if !e.eq_ignore_ascii_case("#N/A"))),
         "ISNUMBER" => EvalValue::Bool(matches!(args.first().map(EvalValue::as_scalar), Some(EvalValue::Number(_)))),
         "ISTEXT" => EvalValue::Bool(matches!(args.first().map(EvalValue::as_scalar), Some(EvalValue::Text(_)))),
+        "POWER" => {
+            if args.len() != 2 { return EvalValue::Error("#VALUE!".into()); }
+            match (args[0].to_number(), args[1].to_number()) {
+                (Ok(a), Ok(b)) => { let r = a.powf(b); if r.is_finite() { EvalValue::Number(r) } else { EvalValue::Error("#NUM!".into()) } }
+                (Err(e), _) | (_, Err(e)) => e,
+            }
+        }
+        "SQRT" => match args.first().map(EvalValue::to_number) {
+            Some(Ok(n)) if n >= 0.0 => EvalValue::Number(n.sqrt()), Some(Ok(_)) => EvalValue::Error("#NUM!".into()), Some(Err(e)) => e,
+            None => EvalValue::Error("#VALUE!".into())
+        },
+        "LN" => match args.first().map(EvalValue::to_number) {
+            Some(Ok(n)) if n > 0.0 => EvalValue::Number(n.ln()), Some(Ok(_)) => EvalValue::Error("#NUM!".into()), Some(Err(e)) => e,
+            None => EvalValue::Error("#VALUE!".into())
+        },
+        "EXP" => match args.first().map(EvalValue::to_number) {
+            Some(Ok(n)) => { let r = n.exp(); if r.is_finite() { EvalValue::Number(r) } else { EvalValue::Error("#NUM!".into()) } } Some(Err(e)) => e,
+            None => EvalValue::Error("#VALUE!".into())
+        },
+        "MEDIAN" => {
+            let mut flat = Vec::new();
+            for a in args { a.flatten_scalars(&mut flat); }
+            calc_funcs::aggregate_values(12, &flat, false, None)
+        }
+        "LARGE" | "SMALL" => {
+            if args.len() != 2 { return EvalValue::Error("#VALUE!".into()); }
+            let mut flat = Vec::new();
+            args[0].flatten_scalars(&mut flat);
+            let k = match args[1].to_number() { Ok(v) => v, Err(e) => return e };
+            calc_funcs::aggregate_values(if name == "LARGE" { 14 } else { 15 }, &flat, false, Some(k))
+        }
+        "RANK" | "RANK.EQ" => {
+            if args.len() < 2 || args.len() > 3 { return EvalValue::Error("#VALUE!".into()); }
+            let target = match args[0].to_number() { Ok(v) => v, Err(e) => return e };
+            let order = args.get(2).and_then(|v| v.to_number().ok()).unwrap_or(0.0);
+            let mut flat = Vec::new();
+            args[1].flatten_scalars(&mut flat);
+            let mut nums = Vec::new();
+            for v in flat { if let EvalValue::Number(n) = v { nums.push(n); } }
+            if !nums.iter().any(|&n| (n - target).abs() <= 1e-12) { return EvalValue::Error("#N/A".into()); }
+            let better = if order != 0.0 { nums.iter().filter(|&&n| n < target - 1e-12).count() } else { nums.iter().filter(|&&n| n > target + 1e-12).count() };
+            EvalValue::Number((better + 1) as f64)
+        }
+        "FIND" | "SEARCH" => {
+            if args.len() < 2 || args.len() > 3 { return EvalValue::Error("#VALUE!".into()); }
+            let needle = match args[0].to_text() { Ok(s) => s, Err(e) => return e };
+            let hay = match args[1].to_text() { Ok(s) => s, Err(e) => return e };
+            let start = match args.get(2) {
+                None | Some(EvalValue::Omitted) => 1usize,
+                Some(v) => match v.to_number() { Ok(n) if n >= 1.0 => n.trunc() as usize, _ => return EvalValue::Error("#VALUE!".into()) },
+            };
+            let hchars: Vec<char> = hay.chars().collect();
+            if start == 0 || start > hchars.len() + 1 { return EvalValue::Error("#VALUE!".into()); }
+            let byte_off: usize = hchars[..(start - 1)].iter().map(|c| c.len_utf8()).sum();
+            let sub = &hay[byte_off..];
+            let pos = if name == "FIND" { sub.find(&needle) } else { sub.to_lowercase().find(&needle.to_lowercase()) };
+            match pos {
+                Some(bp) => { let ch_off = sub[..bp].chars().count(); EvalValue::Number((start + ch_off) as f64) } None => EvalValue::Error("#VALUE!".into())
+            }
+        }
+        "REPLACE" => {
+            if args.len() != 4 { return EvalValue::Error("#VALUE!".into()); }
+            let old = match args[0].to_text() { Ok(s) => s, Err(e) => return e };
+            let start = match args[1].to_number() { Ok(n) if n >= 1.0 => (n.trunc() as usize) - 1, _ => return EvalValue::Error("#VALUE!".into()) };
+            let count = match args[2].to_number() { Ok(n) if n >= 0.0 => n.trunc() as usize, _ => return EvalValue::Error("#VALUE!".into()) };
+            let new_text = match args[3].to_text() { Ok(s) => s, Err(e) => return e };
+            let chars: Vec<char> = old.chars().collect();
+            let s_idx = start.min(chars.len());
+            let e_idx = (s_idx + count).min(chars.len());
+            let mut out: String = chars[..s_idx].iter().collect();
+            out.push_str(&new_text);
+            out.extend(&chars[e_idx..]);
+            EvalValue::Text(out)
+        }
+        "HLOOKUP" => {
+            if args.len() < 3 || args.len() > 4 { return EvalValue::Error("#VALUE!".into()); }
+            let needle = args[0].as_scalar();
+            let EvalValue::Range(ref grid) = args[1] else { return EvalValue::Error("#VALUE!".into()); };
+            let row_idx = match args[2].to_number() { Ok(n) if n >= 1.0 => n.trunc() as usize, _ => return EvalValue::Error("#VALUE!".into()) };
+            let approx = match args.get(3) { None | Some(EvalValue::Omitted) => true, Some(v) => v.to_bool().unwrap_or(true) };
+            if grid.is_empty() || row_idx > grid.len() { return EvalValue::Error("#REF!".into()); }
+            let first_row = &grid[0];
+            let mut found_col: Option<usize> = None;
+            if approx {
+                for (ci, cv) in first_row.iter().enumerate() { if compare_excel(cv, &needle) <= 0 { found_col = Some(ci); } else { break; } }
+            } else { for (ci, cv) in first_row.iter().enumerate() { if compare_excel(cv, &needle) == 0 { found_col = Some(ci); break; } } }
+            match found_col.and_then(|ci| grid[row_idx - 1].get(ci).cloned()) { Some(v) => v, None => EvalValue::Error("#N/A".into()) }
+        }
         "CONCAT" | "CONCATENATE" => {
             let mut out = String::new();
             for arg in args {
@@ -1070,9 +1262,11 @@ pub(crate) struct EvalSnapshot {
     pub cycles: Vec<(String, CellRef)>, pub values: HashMap<(String, CellRef), EvalValue>
 }
 
-pub(crate) fn evaluate_all(wb: &Workbook) -> Result<EvalSnapshot> {
+pub(crate) fn evaluate_all(wb: &Workbook) -> Result<EvalSnapshot> { evaluate_all_at(wb, None) }
+
+pub(crate) fn evaluate_all_at(wb: &Workbook, fixed_now: Option<f64>) -> Result<EvalSnapshot> {
     let formula_cells = wb.collect_formula_cells()?;
-    let mut evaluator = Evaluator::new(wb, &formula_cells)?;
+    let mut evaluator = Evaluator::new(wb, &formula_cells, fixed_now)?;
     let mut snap = EvalSnapshot { evaluated: Vec::new(), unsupported: Vec::new(), errors: Vec::new(), cycles: Vec::new(), values: HashMap::new() };
     for (sheet, coord, _) in &formula_cells {
         let val = evaluator.eval_cell(sheet, *coord);
@@ -1092,8 +1286,11 @@ pub(crate) fn evaluate_all(wb: &Workbook) -> Result<EvalSnapshot> {
 impl Workbook {
     /// Recalculate all supported formula cells in-process and write updated `<v>` caches
     /// directly back into the live XML trees.
-    pub fn recalculate(&self) -> Result<CalcReport> {
-        let snap = evaluate_all(self)?;
+    pub fn recalculate(&self) -> Result<CalcReport> { self.recalculate_at(None) }
+
+    /// Recalculate with an optional fixed Excel serial timestamp for `TODAY()` / `NOW()`.
+    pub fn recalculate_at(&self, fixed_now: Option<f64>) -> Result<CalcReport> {
+        let snap = evaluate_all_at(self, fixed_now)?;
         let report = CalcReport { evaluated: snap.evaluated.len(),
             unsupported: snap.unsupported.iter().map(|(s, c, r)| CalcIssue { sheet: s.clone(), cell_ref: c.to_a1(), reason: r.clone() }).collect(),
             errors: snap.errors.iter().map(|(s, c, r)| CalcIssue { sheet: s.clone(), cell_ref: c.to_a1(), reason: r.clone() }).collect(), cycles: snap.cycles

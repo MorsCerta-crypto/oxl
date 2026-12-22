@@ -101,3 +101,57 @@ impl RangeRef {
 }
 
 impl fmt::Display for RangeRef { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(&self.to_a1()) } }
+
+/// Parse an A1 coordinate (with optional `$` anchors) into `(column_letters, row)`.
+pub fn coordinate_from_string(input: &str) -> Result<(String, u32)> { let c = CellRef::parse(input)?; Ok((CellRef::col_letters(c.col), c.row)) }
+
+/// Parse an A1 coordinate into `(row, col)` (1-based).
+pub fn coordinate_to_tuple(input: &str) -> Result<(u32, u32)> { let c = CellRef::parse(input)?; Ok((c.row, c.col)) }
+
+/// Parse an A1 cell or range string (optionally sheet-qualified) into `(min_col, min_row, max_col, max_row)`.
+pub fn range_boundaries(input: &str) -> Result<(u32, u32, u32, u32)> {
+    let s = input.trim();
+    let local = s.rsplit_once('!').map(|(_, r)| r).unwrap_or(s);
+    if let Some((l, r)) = local.split_once(':') {
+        let lt = l.trim();
+        let rt = r.trim();
+        // Whole-column range like A:C
+        if lt.chars().all(|c| c.is_ascii_alphabetic() || c == '$') && rt.chars().all(|c| c.is_ascii_alphabetic() || c == '$') {
+            let c1 = CellRef::parse_col(lt)?;
+            let c2 = CellRef::parse_col(rt)?;
+            return Ok((c1.min(c2), 1, c1.max(c2), CellRef::MAX_ROW));
+        }
+        // Whole-row range like 2:5
+        if lt.chars().all(|c| c.is_ascii_digit() || c == '$') && rt.chars().all(|c| c.is_ascii_digit() || c == '$') {
+            let r1: u32 = lt.trim_start_matches('$').parse().map_err(|_| OxlError::InvalidRef(format!("invalid row in '{input}'")))?;
+            let r2: u32 = rt.trim_start_matches('$').parse().map_err(|_| OxlError::InvalidRef(format!("invalid row in '{input}'")))?;
+            if r1 == 0 || r2 == 0 || r1 > CellRef::MAX_ROW || r2 > CellRef::MAX_ROW {
+                return Err(OxlError::InvalidRef(format!("row out of bounds in '{input}'")));
+            }
+            return Ok((1, r1.min(r2), CellRef::MAX_COL, r1.max(r2)));
+        }
+    }
+    let rr = RangeRef::parse(local)?;
+    Ok((rr.start.col, rr.start.row, rr.end.col, rr.end.row))
+}
+
+/// Convert an A1 cell or range string to absolute `$A$1` / `$A$1:$B$2` form.
+pub fn absolute_coordinate(input: &str) -> Result<String> {
+    let s = input.trim();
+    if let Some((sh, local)) = s.rsplit_once('!') { return Ok(format!("{sh}!{}", absolute_coordinate(local)?)); }
+    if let Some((l, r)) = s.split_once(':') {
+        let a = CellRef::parse(l)?;
+        let b = CellRef::parse(r)?;
+        return Ok(format!("${}${}:${}${}", CellRef::col_letters(a.col), a.row, CellRef::col_letters(b.col), b.row));
+    }
+    let a = CellRef::parse(s)?;
+    Ok(format!("${}${}", CellRef::col_letters(a.col), a.row))
+}
+
+/// Quote an Excel sheet name for formula references when needed (matching Excel/openpyxl rules).
+pub fn quote_sheetname(name: &str) -> String {
+    if name.starts_with('\'') && name.ends_with('\'') && name.len() >= 2 { return name.to_string(); }
+    let needs_quote = name.is_empty() || !name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        || name.chars().any(|c| !(c.is_ascii_alphanumeric() || c == '_')) || CellRef::parse(name).is_ok();
+    if needs_quote { format!("'{}'", name.replace('\'', "''")) } else { name.to_string() }
+}

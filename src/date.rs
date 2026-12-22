@@ -173,3 +173,20 @@ pub(crate) fn unix_days_to_serial(unix_days: i64, date_1904: bool) -> f64 {
 
 /// Weekday index with Monday=0 .. Friday=4, Saturday=5, Sunday=6.
 pub(crate) fn weekday_mon0(unix_days: i64) -> u8 { (unix_days + 3).rem_euclid(7) as u8 }
+
+/// Current UTC `(year, month, day, hour, minute, second)` from `SystemTime::now()`.
+pub fn current_utc_ymdhms() -> (i32, u8, u8, u8, u8, u8) {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    ((y), m, d, (rem / 3600) as u8, ((rem % 3600) / 60) as u8, (rem % 60) as u8)
+}
+
+/// Convert Unix epoch seconds to Excel serial number.
+pub fn unix_secs_to_serial(secs: i64, date_1904: bool) -> f64 {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    ymdhms_to_serial(y, m, d, (rem / 3600) as u8, ((rem % 3600) / 60) as u8, (rem % 60) as u8, date_1904)
+}

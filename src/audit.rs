@@ -9,7 +9,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TraceNode {
-    pub sheet: String, pub cell_ref: String, pub value: Option<String>, pub formula: Option<String>, pub precedents: Vec<TraceNode>, pub truncated: bool
+    pub sheet: String, pub cell_ref: String, pub value: Option<String>, pub formula: Option<String>, pub precedents: Vec<TraceNode>, pub truncated: bool,
+    pub unresolved_volatile: bool
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -83,21 +84,38 @@ impl FormulaGraph {
         visited.into_iter().map(|(sh, c)| (sh, c.to_a1())).collect()
     }
 
-    pub(crate) fn trace_node(&self, wb: &Workbook, key: &CellKey, depth: usize, max_depth: usize, path: &mut HashSet<CellKey>) -> Result<TraceNode> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn trace_node_bounded(
+        &self, wb: &Workbook, key: &CellKey, depth: usize, max_depth: usize, max_nodes: Option<usize>, max_links: Option<usize>, nodes: &mut usize,
+        links: &mut usize, reverse: bool, path: &mut HashSet<CellKey>) -> Result<TraceNode> {
+        *nodes += 1;
         let info = wb.get_cell_by_ref(&key.0, key.1)?;
         let formula = self.formulas.get(key).cloned().or(info.formula);
-        let preds = self.forward.get(key);
+        let unresolved_volatile = formula.as_deref().is_some_and(|f| {
+            let u = f.to_ascii_uppercase();
+            u.contains("INDIRECT(") || u.contains("OFFSET(")
+        });
+        let edges = if reverse { self.reverse.get(key) } else { self.forward.get(key) };
         let mut children = Vec::new();
-        let mut truncated = false;
-        if let Some(pset) = preds {
+        let mut truncated = unresolved_volatile;
+        if let Some(pset) = edges {
             if !pset.is_empty() {
-                if depth >= max_depth || !path.insert(key.clone()) { truncated = true; } else {
-                    for p in pset { children.push(self.trace_node(wb, p, depth + 1, max_depth, path)?); }
+                if depth >= max_depth || max_nodes.is_some_and(|m| *nodes >= m) || max_links.is_some_and(|m| *links >= m) || !path.insert(key.clone()) {
+                    truncated = true;
+                } else {
+                    for p in pset {
+                        if max_nodes.is_some_and(|m| *nodes >= m) || max_links.is_some_and(|m| *links >= m) { truncated = true; break; }
+                        *links += 1;
+                        let child = self.trace_node_bounded(wb, p, depth + 1, max_depth, max_nodes, max_links, nodes, links, reverse, path)?;
+                        if child.truncated { truncated = true; }
+                        children.push(child);
+                    }
                     path.remove(key);
                 }
             }
         }
-        Ok(TraceNode { sheet: key.0.clone(), cell_ref: key.1.to_a1(), value: info.value.as_display_string(), formula, precedents: children, truncated })
+        Ok(TraceNode { sheet: key.0.clone(), cell_ref: key.1.to_a1(), value: info.value.as_display_string(), formula, precedents: children, truncated,
+            unresolved_volatile })
     }
 }
 
@@ -296,10 +314,46 @@ impl Workbook {
 
     /// Trace calculation inputs recursively across sheets up to `max_depth`.
     pub fn trace(&self, sheet_name: &str, a1: &str, max_depth: usize) -> Result<TraceNode> {
-        let target = CellRef::parse(a1)?;
+        self.trace_ex(sheet_name, a1, "precedents", max_depth, None, None)
+    }
+
+    /// Bounded trace supporting `direction` (`"precedents"` or `"dependents"`), range roots (`"A1:B10"`),
+    /// node/link budgets, and `unresolved_volatile` detection for `INDIRECT`/`OFFSET`.
+    pub fn trace_ex(
+        &self, sheet_name: &str, ref_a1: &str, direction: &str, max_depth: usize, max_nodes: Option<usize>, max_links: Option<usize>) -> Result<TraceNode> {
+        let reverse = match direction {
+            "precedents" => false, "dependents" => true,
+            other => return Err(crate::error::OxlError::InvalidRef(format!("invalid trace direction '{other}' (expected 'precedents' or 'dependents')")))
+        };
         let graph = FormulaGraph::build(self)?;
-        let mut path = HashSet::new();
-        graph.trace_node(self, &(sheet_name.to_string(), target), 0, max_depth, &mut path)
+        if !ref_a1.contains(':') {
+            let target = CellRef::parse(ref_a1)?;
+            let mut path = HashSet::new();
+            let mut nodes = 0usize;
+            let mut links = 0usize;
+            return graph.trace_node_bounded(
+                self, &(sheet_name.to_string(), target), 0, max_depth, max_nodes, max_links, &mut nodes, &mut links, reverse, &mut path);
+        }
+        let range = crate::coord::RangeRef::parse(ref_a1)?;
+        let mut nodes = 0usize;
+        let mut links = 0usize;
+        let mut children = Vec::new();
+        let mut truncated = false;
+        let mut unresolved_volatile = false;
+        'outer: for r in range.start.row..=range.end.row {
+            for c in range.start.col..=range.end.col {
+                if max_nodes.is_some_and(|m| nodes >= m) || max_links.is_some_and(|m| links >= m) { truncated = true; break 'outer; }
+                let mut path = HashSet::new();
+                let child = graph.trace_node_bounded(
+                    self, &(sheet_name.to_string(), CellRef { row: r, col: c }), 0, max_depth, max_nodes, max_links, &mut nodes, &mut links, reverse, &mut path
+                )?;
+                if child.truncated { truncated = true; }
+                if child.unresolved_volatile { unresolved_volatile = true; }
+                children.push(child);
+            }
+        }
+        Ok(TraceNode { sheet: sheet_name.to_string(), cell_ref: range.to_a1(), value: None, formula: None, precedents: children, truncated, unresolved_volatile
+        })
     }
 
     /// Perform a comprehensive, non-destructive audit of cached vs. recomputed values, errors,

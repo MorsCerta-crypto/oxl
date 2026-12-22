@@ -14,13 +14,19 @@ assert sh["B3"].value == 84
 
 from __future__ import annotations
 
+import datetime as dt
 from pathlib import Path
 from typing import Any, Iterator
 
 from . import _native
 from .build import XmlExpr
 
-__all__ = ["Workbook", "Sheet", "Cell", "Range", "Table", "TableRow", "Tables", "SheetXml", "PackageView", "compare"]
+__all__ = [
+    "Workbook", "Sheet", "Cell", "Range", "Table", "TableRow", "Tables", "SheetXml", "PackageView", "compare",
+    "get_column_letter", "column_index_from_string", "coordinate_from_string", "coordinate_to_tuple",
+    "range_boundaries", "absolute_coordinate", "quote_sheetname", "is_date_format", "from_excel", "to_excel",
+    "parse_formula", "translate_formula", "describe_chart_xml", "xml_parse_check",
+]
 
 _FormulaCell = tuple[str, str]
 _ValueRow = list[Any]
@@ -84,6 +90,19 @@ class Cell:
     def style(self) -> int | None: return self._info()["style_index"]
 
     @property
+    def data_type(self) -> str: return self._info()["data_type"]
+
+    @property
+    def number_format(self) -> str: return self.style_info()["number_format"]
+
+    @property
+    def font_bold(self) -> bool: return bool(self.style_info()["font_bold"])
+
+    def style_info(self) -> dict[str, Any]:
+        "Resolved style metadata (number format, font bold/italic/name/size/color, fill)."
+        return self._native.cell_style_info(self._sheet, self.ref)
+
+    @property
     def dependents(self) -> list[_FormulaCell]:
         "All formula cells `(sheet, ref)` transitively depending on this cell."
         return self._native.dependents(self._sheet, self.ref)
@@ -93,9 +112,9 @@ class Cell:
         "All input cells `(sheet, ref)` transitively feeding this cell."
         return self._native.precedents(self._sheet, self.ref)
 
-    def trace(self, *, max_depth: int = 8) -> dict[str, Any]:
-        "Trace this cell's inputs recursively across sheets."
-        return self._native.trace(self._sheet, self.ref, max_depth)
+    def trace(self, *, max_depth: int = 8, direction: str = "precedents", max_nodes: int | None = None, max_links: int | None = None) -> dict[str, Any]:
+        "Trace this cell's inputs or dependents recursively across sheets."
+        return self._native.trace(self._sheet, self.ref, max_depth, direction, max_nodes, max_links)
 
     def __repr__(self) -> str:
         info = self._info()
@@ -163,6 +182,68 @@ class Sheet:
             return
         if isinstance(val, str) and val.startswith("="): self._native.set_cell_formula(self.name, ref, val)
         else: self._native.set_cell_value(self.name, ref, val)
+
+    @property
+    def protected(self) -> bool:
+        "Whether `<sheetProtection>` is enabled on this worksheet."
+        return bool(self._native.sheet_protection(self.name))
+
+    @property
+    def sheet_state(self) -> str:
+        "Worksheet visibility state (`'visible'`, `'hidden'`, or `'veryHidden'`)."
+        return self._native.sheet_state(self.name)
+
+    @property
+    def print_area(self) -> str | None:
+        "Print area formula for this worksheet (`_xlnm.Print_Area`), or None."
+        return self._native.print_area(self.name)
+
+    @property
+    def merged_cells(self) -> list[str]:
+        "All merged cell ranges (e.g. `['A1:C1']`) on this worksheet."
+        return self._native.merged_cells(self.name)
+
+    @property
+    def hidden_rows(self) -> list[int]:
+        "Sorted 1-based row numbers marked hidden on this worksheet."
+        return self._native.hidden_rows(self.name)
+
+    @property
+    def hidden_columns(self) -> list[int]:
+        "Sorted 1-based column indices marked hidden on this worksheet."
+        return self._native.hidden_columns(self.name)
+
+    @property
+    def comments(self) -> dict[str, str]:
+        "Mapping `{cell_ref: comment_text}` for comments attached to this worksheet."
+        return self._native.comments(self.name)
+
+    @property
+    def data_validations(self) -> list[dict]:
+        "Data validation rules defined on this worksheet."
+        return self._native.data_validations(self.name)
+
+    def cells(self) -> list[dict]:
+        "All occupied (sparse) cells sorted by `(row, col)` with value, formula, cached, stale, style_index, number_format, data_type."
+        return self._native.sheet_cells(self.name)
+
+    @property
+    def charts(self) -> list[dict]:
+        "Structured metadata for all OOXML charts attached to this worksheet."
+        return self._native.charts(self.name)
+
+    def add_range_bar_chart(self, anchor: str, *, title: str, categories_ref: str, categories: list[str], lower_ref: str, lower_values: list[float],
+        span_ref: str, span_values: list[float], upper_values: list[float], colors: list[str], label_colors: list[str] | None = None,
+        minimum: float, maximum: float, major_unit: float, num_fmt: str = "$0.00") -> str:
+        "Build and attach a stacked horizontal range bar chart."
+        return self._native.add_range_bar_chart(self.name, anchor, title, categories_ref, list(categories), lower_ref, [float(v) for v in lower_values],
+            span_ref, [float(v) for v in span_values], [float(v) for v in upper_values], list(colors), list(label_colors or []),
+            float(minimum), float(maximum), float(major_unit), num_fmt)
+
+    def add_line_chart(self, anchor: str, *, title: str, series: list[dict], minimum: float | None = None, maximum: float | None = None,
+        major_unit: float | None = None, primary_cat_title: str = "", secondary_cat_title: str = "") -> str:
+        "Build and attach a line chart."
+        return self._native.add_line_chart(self.name, anchor, title, series, minimum, maximum, major_unit, primary_cat_title, secondary_cat_title)
 
     def clear(self, ref: str) -> int:
         "Clear cell values and formulas in `ref` (single cell or A1:D10 range), preserving styles."
@@ -312,6 +393,16 @@ class Workbook:
     def sheets(self) -> list[str]: return self._native.sheet_names()
 
     @property
+    def active(self) -> Sheet:
+        "First worksheet in the workbook."
+        return Sheet(self._native, self.sheets[0])
+
+    @property
+    def has_vba(self) -> bool:
+        "Whether the package contains a VBA project part (`.xlsm`)."
+        return bool(self._native.has_vba())
+
+    @property
     def names(self) -> dict[str, str]:
         "Defined names (`<definedName>`) in the workbook."
         return dict(self._native.defined_names())
@@ -328,9 +419,18 @@ class Workbook:
 
     def __contains__(self, sheet_name: str) -> bool: return sheet_name in self.sheets
 
-    def recalculate(self) -> dict[str, Any]:
+    def recalculate(self, *, fixed_now: float | dt.datetime | dt.date | None = None) -> dict[str, Any]:
         "Evaluate supported formulas in-process and write updated `<v>` caches back into the XML tree."
-        return self._native.recalculate()
+        serial = None if fixed_now is None else (float(fixed_now) if isinstance(fixed_now, (int, float)) else to_excel(fixed_now))
+        return self._native.recalculate(serial)
+
+    def set_defined_name(self, name: str, formula: str, *, local_sheet_id: int | None = None) -> None:
+        "Add or update a workbook- or sheet-scoped defined name."
+        self._native.set_defined_name(name, formula, local_sheet_id)
+
+    def remove_defined_name(self, name: str) -> bool:
+        "Remove a defined name by name."
+        return bool(self._native.remove_defined_name(name))
 
     def dependents(self, sheet: str, ref: str, *, recursive: bool = True) -> list[_FormulaCell]:
         "Return formula cells `(sheet, ref)` depending on `sheet!ref`."
@@ -340,9 +440,18 @@ class Workbook:
         "Return input cells `(sheet, ref)` referenced by `sheet!ref`."
         return self._native.precedents(sheet, ref, recursive)
 
-    def trace(self, sheet: str, ref: str, *, max_depth: int = 8) -> dict[str, Any]:
-        "Trace formula inputs recursively across sheets up to `max_depth`."
-        return self._native.trace(sheet, ref, max_depth)
+    def trace(self, sheet: str, ref: str, *, max_depth: int = 8, direction: str = "precedents",
+        max_nodes: int | None = None, max_links: int | None = None) -> dict[str, Any]:
+        "Trace formula inputs or dependents recursively across sheets with optional node/link budgets."
+        return self._native.trace(sheet, ref, max_depth, direction, max_nodes, max_links)
+
+    def to_pdf_bytes(self) -> bytes:
+        "Render all sheets and attached charts to a self-contained PDF 1.4 byte string."
+        return self._native.to_pdf_bytes()
+
+    def export_pdf(self, path: str | Path) -> None:
+        "Render all sheets and attached charts to a PDF 1.4 file at `path`."
+        self._native.export_pdf(str(path))
 
     def audit(self) -> dict[str, Any]:
         "Non-destructively audit cached vs. recomputed formulas, errors, external links, inconsistencies, and sum checks."
@@ -397,3 +506,80 @@ def _coerce_wb(src: Workbook | str | Path | bytes | bytearray) -> Workbook:
 def compare(before: Workbook | str | Path | bytes, after: Workbook | str | Path | bytes) -> dict[str, Any]:
     "Compare two `.xlsx` workbooks semantically across sheets, cells (values and formulas), and tables."
     return _native.compare(_coerce_wb(before)._native, _coerce_wb(after)._native)
+
+
+def get_column_letter(col: int) -> str:
+    "Convert a 1-based column index to its Excel column letters (e.g. `1 -> 'A'`)."
+    return _native.get_column_letter(col)
+
+
+def column_index_from_string(col: str) -> int:
+    "Convert Excel column letters to a 1-based column index (e.g. `'AA' -> 27`)."
+    return _native.column_index_from_string(col)
+
+
+def coordinate_from_string(a1: str) -> tuple[str, int]:
+    "Split an A1 cell coordinate into `(column_letters, row)`."
+    return _native.coordinate_from_string(a1)
+
+
+def coordinate_to_tuple(a1: str) -> tuple[int, int]:
+    "Convert an A1 cell coordinate into `(row, col)` (1-based)."
+    return _native.coordinate_to_tuple(a1)
+
+
+def range_boundaries(ref: str) -> tuple[int, int, int, int]:
+    "Parse an A1 cell or range string into `(min_col, min_row, max_col, max_row)`."
+    return _native.range_boundaries(ref)
+
+
+def absolute_coordinate(ref: str) -> str:
+    "Convert an A1 cell or range string to `$A$1` / `$A$1:$B$2` form."
+    return _native.absolute_coordinate(ref)
+
+
+def quote_sheetname(name: str) -> str:
+    "Quote an Excel sheet name for use in formulas when needed."
+    return _native.quote_sheetname(name)
+
+
+def is_date_format(fmt: str) -> bool:
+    "Return whether an Excel number format code represents a date or time."
+    return bool(_native.is_date_format(fmt))
+
+
+def from_excel(serial: float, *, date_1904: bool = False) -> dt.date | dt.datetime | None:
+    "Convert an Excel serial number to a Python `date` or `datetime`."
+    res = _native.excel_serial_to_ymdhms(float(serial), date_1904)
+    if res is None: return None
+    y, m, d, h, mi, s = res
+    return dt.date(y, m, d) if (h, mi, s) == (0, 0, 0) else dt.datetime(y, m, d, h, mi, s)
+
+
+def to_excel(val: dt.date | dt.datetime, *, date_1904: bool = False) -> float:
+    "Convert a Python `date` or `datetime` to an Excel serial number."
+    if isinstance(val, dt.datetime):
+        return _native.ymdhms_to_excel_serial(val.year, val.month, val.day, val.hour, val.minute, val.second, date_1904)
+    return _native.ymdhms_to_excel_serial(val.year, val.month, val.day, 0, 0, 0, date_1904)
+
+
+def parse_formula(formula: str) -> list[dict]:
+    "Tokenize and syntax-check an Excel formula (including spill `#` suffix)."
+    return _native.parse_formula(formula)
+
+
+def translate_formula(formula: str, origin: str, target: str) -> str:
+    "Shift relative cell references in `formula` from `origin` to `target`."
+    return _native.translate_formula(formula, origin, target)
+
+
+def describe_chart_xml(xml: str | bytes) -> dict[str, Any]:
+    "Parse an OOXML `<c:chartSpace>` XML payload into structured chart metadata."
+    data = xml.encode("utf-8") if isinstance(xml, str) else bytes(xml)
+    return _native.describe_chart_xml(data)
+
+
+def xml_parse_check(data: str | bytes) -> None:
+    "Validate XML well-formedness using Rust `quick-xml` (no external entity expansion)."
+    raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
+    _native.xml_parse_check(raw)

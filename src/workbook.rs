@@ -175,7 +175,8 @@ impl Workbook {
             ns = schema::NS_SPREADSHEETML, r = schema::NS_OFFICE_REL,
         );
         let sheet1_xml = format!(
-            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="{ns}"><sheetData/></worksheet>"#, ns = schema::NS_SPREADSHEETML,
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="{ns}" xmlns:r="{r}"><sheetData/></worksheet>"#,
+            ns = schema::NS_SPREADSHEETML, r = schema::NS_OFFICE_REL,
         );
         let styles_xml = format!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet xmlns="{ns}"><fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs></styleSheet>"#,
@@ -392,8 +393,10 @@ impl Workbook {
             n += 1;
         };
         let target = part_path.strip_prefix("xl/").unwrap_or(&part_path).to_string();
-        let sheet_xml =
-            format!(r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="{}"><sheetData/></worksheet>"#, schema::NS_SPREADSHEETML);
+        let sheet_xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="{}" xmlns:r="{}"><sheetData/></worksheet>"#, schema::NS_SPREADSHEETML,
+            schema::NS_OFFICE_REL
+        );
         g.package.set_xml_part(&part_path, XmlTree::parse(sheet_xml.as_bytes())?);
         g.package.ensure_content_type_override(&part_path, schema::CT_WORKSHEET)?;
         let wb_part = g.workbook_part.clone();
@@ -807,6 +810,328 @@ impl Workbook {
         ));
         report
     }
+
+    /// Return whether `<sheetProtection>` is enabled on `sheet_name`.
+    pub fn sheet_protection(&self, sheet_name: &str) -> Result<bool> {
+        let mut g = self.inner.lock().unwrap();
+        let part = g.sheet_part(sheet_name)?.to_string();
+        let tree = g.package.xml(&part)?;
+        let Some(root) = tree.root() else { return Ok(false); };
+        let Some(prot) = tree.find_child_local(root, "sheetProtection") else { return Ok(false); };
+        let sheet_attr = tree.element(prot).and_then(|e| e.attr("sheet"));
+        Ok(sheet_attr.is_none_or(|v| v == "1" || v.eq_ignore_ascii_case("true")))
+    }
+
+    /// Add or update a workbook- or sheet-scoped `<definedName>`.
+    pub fn set_defined_name(&self, name: &str, formula: &str, local_sheet_id: Option<usize>) -> Result<()> {
+        let mut g = self.inner.lock().unwrap();
+        let wb_part = g.workbook_part.clone();
+        let cleaned = formula.strip_prefix('=').unwrap_or(formula).to_string();
+        {
+            let tree = g.package.xml_mut(&wb_part)?;
+            let root = tree.root().ok_or_else(|| OxlError::Package("workbook.xml missing root".into()))?;
+            let dns = match tree.find_child_local(root, "definedNames") {
+                Some(id) => id,
+                None => {
+                    let id = tree.create_element("definedNames", Vec::new())?;
+                    tree.insert_in_schema_order(root, id);
+                    id
+                }
+            };
+            let existing = tree.find_children_local(dns, "definedName").into_iter().find(|&cid| {
+                tree.element(cid)
+                    .is_some_and(|el| el.attr("name") == Some(name) && el.attr("localSheetId").and_then(|s| s.parse::<usize>().ok()) == local_sheet_id)
+            });
+            let nid = match existing {
+                Some(id) => id,
+                None => {
+                    let mut attrs = vec![("name".into(), name.to_string())];
+                    if let Some(lid) = local_sheet_id { attrs.push(("localSheetId".into(), lid.to_string())); }
+                    let id = tree.create_element("definedName", attrs)?;
+                    tree.append_child(dns, id);
+                    id
+                }
+            };
+            tree.set_text(nid, &cleaned)?;
+        }
+        if let Some(dn) = g.defined_names.iter_mut().find(|d| d.name == name && d.local_sheet_id == local_sheet_id) { dn.formula = cleaned; }
+        else { g.defined_names.push(DefinedName { name: name.to_string(), formula: cleaned, local_sheet_id }); }
+        Ok(())
+    }
+
+    /// Remove a `<definedName>` by name (returns `true` if removed).
+    pub fn remove_defined_name(&self, name: &str) -> Result<bool> {
+        let mut g = self.inner.lock().unwrap();
+        let wb_part = g.workbook_part.clone();
+        let mut removed = false;
+        {
+            let tree = g.package.xml_mut(&wb_part)?;
+            if let Some(root) = tree.root() {
+                if let Some(dns) = tree.find_child_local(root, "definedNames") {
+                    let matches: Vec<_> = tree.find_children_local(dns, "definedName").into_iter()
+                        .filter(|&cid| tree.element(cid).and_then(|e| e.attr("name")) == Some(name)).collect();
+                    for cid in matches {
+                        tree.remove_node(cid);
+                        removed = true;
+                    }
+                }
+            }
+        }
+        g.defined_names.retain(|d| d.name != name);
+        Ok(removed)
+    }
+
+    /// Parse and return metadata for all OOXML charts attached to `sheet_name`.
+    pub fn charts(&self, sheet_name: &str) -> Result<Vec<crate::chart::ChartInfo>> {
+        let mut g = self.inner.lock().unwrap();
+        let sheet_part = g.sheet_part(sheet_name)?.to_string();
+        let sheet_rels = g.package.relationships(&sheet_part)?;
+        let mut chart_parts = Vec::new();
+        for rel in sheet_rels {
+            if !rel.rel_type.ends_with("/drawing") { continue; }
+            let drawing_part = package::resolve_target(&sheet_part, &rel.target);
+            if !g.package.has_part(&drawing_part) { continue; }
+            let draw_rels = g.package.relationships(&drawing_part)?;
+            for drel in draw_rels {
+                if !drel.rel_type.ends_with("/chart") { continue; }
+                let cpart = package::resolve_target(&drawing_part, &drel.target);
+                if g.package.has_part(&cpart) { chart_parts.push(cpart); }
+            }
+        }
+        let mut out = Vec::with_capacity(chart_parts.len());
+        for cpart in chart_parts {
+            let bytes = g.package.read_raw(&cpart)?;
+            out.push(crate::chart::parse_chart_xml(&bytes)?);
+        }
+        Ok(out)
+    }
+
+    /// Attach a chart XML payload (`<c:chartSpace>`) to `sheet_name` at cell `anchor`.
+    pub fn attach_chart_xml(&self, sheet_name: &str, anchor: &str, chart_xml: &str) -> Result<String> {
+        let anchor_ref = CellRef::parse(anchor)?;
+        let mut g = self.inner.lock().unwrap();
+        let sheet_part = g.sheet_part(sheet_name)?.to_string();
+
+        // Allocate unique chart part path
+        let mut cn = 1usize;
+        let chart_part = loop {
+            let p = format!("xl/charts/chart{cn}.xml");
+            if !g.package.has_part(&p) { break p; }
+            cn += 1;
+        };
+        g.package.set_raw_part(&chart_part, chart_xml.as_bytes().to_vec());
+        g.package.ensure_content_type_override(&chart_part, "application/vnd.openxmlformats-officedocument.drawingml.chart+xml")?;
+
+        // Find existing drawing part on sheet or create one
+        let sheet_rels = g.package.relationships(&sheet_part)?;
+        let existing_drawing = sheet_rels.iter().find(|r| r.rel_type.ends_with("/drawing")).map(|r| package::resolve_target(&sheet_part, &r.target));
+
+        let drawing_part = match existing_drawing {
+            Some(dp) => dp,
+            None => {
+                let mut dn = 1usize;
+                let dp = loop {
+                    let p = format!("xl/drawings/drawing{dn}.xml");
+                    if !g.package.has_part(&p) { break p; }
+                    dn += 1;
+                };
+                let empty_wsdr = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/>"#;
+                g.package.set_xml_part(&dp, XmlTree::parse(empty_wsdr.as_bytes())?);
+                g.package.ensure_content_type_override(&dp, "application/vnd.openxmlformats-officedocument.drawing+xml")?;
+                let rel_target = format!("../{}", dp.strip_prefix("xl/").unwrap_or(&dp));
+                let draw_rid =
+                    g.package.ensure_relationship(&sheet_part, "http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing", &rel_target)?;
+                let stree = g.package.xml_mut(&sheet_part)?;
+                if let Some(root) = stree.root() {
+                    if let Some(root_el) = stree.element_mut(root) {
+                        if root_el.attr("xmlns:r").is_none() { root_el.set_attr("xmlns:r", schema::NS_OFFICE_REL.to_string()); }
+                    }
+                    if stree.find_child_local(root, "drawing").is_none() {
+                        let dnode = stree.create_element("drawing", vec![("r:id".into(), draw_rid)])?;
+                        stree.insert_in_schema_order(root, dnode);
+                    }
+                }
+                dp
+            }
+        };
+
+        let chart_rel_target = format!("../{}", chart_part.strip_prefix("xl/").unwrap_or(&chart_part));
+        let chart_rid =
+            g.package.ensure_relationship(&drawing_part, "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart", &chart_rel_target)?;
+        let c0 = anchor_ref.col - 1;
+        let r0 = anchor_ref.row - 1;
+        let anchor_xml = format!(
+            r#"<xdr:twoCellAnchor xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><xdr:from><xdr:col>{c0}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{r0}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>{}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="{cn}" name="Chart {cn}"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart r:id="{chart_rid}"/></a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>"#,
+            c0 + 10, r0 + 18
+        );
+        let dtree = g.package.xml_mut(&drawing_part)?;
+        if let Some(root) = dtree.root() { dtree.attach_xml_fragment(root, &anchor_xml, None)?; }
+        Ok(chart_part)
+    }
+
+    /// Build and attach a stacked range bar chart to `sheet_name` at `anchor`.
+    pub fn add_range_bar_chart(&self, sheet_name: &str, anchor: &str, spec: &crate::chart::BarChartSpec) -> Result<String> {
+        let xml = crate::chart::build_range_bar_chart_xml(spec);
+        self.attach_chart_xml(sheet_name, anchor, &xml)
+    }
+
+    /// Build and attach a line chart to `sheet_name` at `anchor`.
+    pub fn add_line_chart(&self, sheet_name: &str, anchor: &str, spec: &crate::chart::LineChartSpec) -> Result<String> {
+        let xml = crate::chart::build_line_chart_xml(spec);
+        self.attach_chart_xml(sheet_name, anchor, &xml)
+    }
+
+    /// Return whether the workbook package contains a VBA project part (`.xlsm`).
+    pub fn has_vba(&self) -> bool { self.part_names().iter().any(|p| p.to_ascii_lowercase().ends_with("vbaproject.bin")) }
+
+    /// Return all merged cell ranges (e.g. `["A1:C1", ...]`) on `sheet_name`.
+    pub fn merged_cells(&self, sheet_name: &str) -> Result<Vec<String>> {
+        let mut g = self.inner.lock().unwrap();
+        let part = g.sheet_part(sheet_name)?.to_string();
+        let tree = g.package.xml(&part)?;
+        let Some(root) = tree.root() else { return Ok(Vec::new()); };
+        let Some(mc) = tree.find_child_local(root, "mergeCells") else { return Ok(Vec::new()); };
+        Ok(tree.find_children_local(mc, "mergeCell").into_iter().filter_map(|id| tree.element(id).and_then(|e| e.attr("ref")).map(str::to_string)).collect())
+    }
+
+    /// Return sorted 1-based row numbers marked hidden on `sheet_name`.
+    pub fn hidden_rows_list(&self, sheet_name: &str) -> Result<Vec<u32>> {
+        let mut rows: Vec<u32> = self.hidden_rows(sheet_name)?.into_iter().collect();
+        rows.sort_unstable();
+        Ok(rows)
+    }
+
+    /// Return sorted 1-based column indices marked hidden in `<cols>` on `sheet_name`.
+    pub fn hidden_columns(&self, sheet_name: &str) -> Result<Vec<u32>> {
+        let mut g = self.inner.lock().unwrap();
+        let part = g.sheet_part(sheet_name)?.to_string();
+        let tree = g.package.xml(&part)?;
+        let mut hidden = std::collections::BTreeSet::new();
+        let Some(root) = tree.root() else { return Ok(Vec::new()); };
+        for cols_id in tree.find_children_local(root, "cols") {
+            for col_id in tree.find_children_local(cols_id, "col") {
+                let Some(el) = tree.element(col_id) else { continue; };
+                if matches!(el.attr("hidden"), Some("1" | "true")) {
+                    let min_c = el.attr("min").and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                    let max_c = el.attr("max").and_then(|s| s.parse::<u32>().ok()).unwrap_or(min_c);
+                    if min_c > 0 && max_c >= min_c && max_c - min_c < 10_000 { for c in min_c..=max_c { hidden.insert(c); } }
+                }
+            }
+        }
+        Ok(hidden.into_iter().collect())
+    }
+
+    /// Return the worksheet visibility state (`"visible"`, `"hidden"`, or `"veryHidden"`).
+    pub fn sheet_state(&self, sheet_name: &str) -> Result<String> {
+        let mut g = self.inner.lock().unwrap();
+        let wb_part = g.workbook_part.clone();
+        let tree = g.package.xml(&wb_part)?;
+        let root = tree.root().ok_or_else(|| OxlError::Package("workbook.xml missing root".into()))?;
+        let sheets = tree.find_child_local(root, "sheets").ok_or_else(|| OxlError::Package("workbook.xml missing <sheets>".into()))?;
+        for sid in tree.find_children_local(sheets, "sheet") {
+            if let Some(el) = tree.element(sid) { if el.attr("name") == Some(sheet_name) { return Ok(el.attr("state").unwrap_or("visible").to_string()); } }
+        }
+        Err(OxlError::NotFound(format!("sheet '{sheet_name}' not found")))
+    }
+
+    /// Return the print area formula for `sheet_name` (from `_xlnm.Print_Area`), if set.
+    pub fn print_area(&self, sheet_name: &str) -> Result<Option<String>> {
+        let g = self.inner.lock().unwrap();
+        let idx = g.sheets.iter().position(|s| s.name == sheet_name).ok_or_else(|| OxlError::NotFound(format!("sheet '{sheet_name}' not found")))?;
+        Ok(g.defined_names.iter().find(|d| d.name.eq_ignore_ascii_case("_xlnm.Print_Area") && d.local_sheet_id == Some(idx)).map(|d| d.formula.clone()))
+    }
+
+    /// Return `{cell_ref: comment_text}` parsed from the worksheet's comments part.
+    pub fn comments(&self, sheet_name: &str) -> Result<BTreeMap<String, String>> {
+        let mut g = self.inner.lock().unwrap();
+        let sheet_part = g.sheet_part(sheet_name)?.to_string();
+        let rels = g.package.relationships(&sheet_part)?;
+        let Some(crel) = rels.iter().find(|r| r.rel_type.ends_with("/comments")) else { return Ok(BTreeMap::new()); };
+        let cpart = package::resolve_target(&sheet_part, &crel.target);
+        if !g.package.has_part(&cpart) { return Ok(BTreeMap::new()); }
+        let tree = g.package.xml(&cpart)?;
+        let mut out = BTreeMap::new();
+        let Some(root) = tree.root() else { return Ok(out); };
+        let Some(list) = tree.find_child_local(root, "commentList") else { return Ok(out); };
+        for cid in tree.find_children_local(list, "comment") {
+            let Some(el) = tree.element(cid) else { continue; };
+            let Some(cell_ref) = el.attr("ref").map(str::to_string) else { continue; };
+            let text = tree.find_child_local(cid, "text").map(|tid| tree.deep_text_content(tid)).unwrap_or_default();
+            out.insert(cell_ref, text);
+        }
+        Ok(out)
+    }
+
+    /// Return `<dataValidation>` rules on `sheet_name`.
+    pub fn data_validations(&self, sheet_name: &str) -> Result<Vec<DataValidationInfo>> {
+        let mut g = self.inner.lock().unwrap();
+        let part = g.sheet_part(sheet_name)?.to_string();
+        let tree = g.package.xml(&part)?;
+        let mut out = Vec::new();
+        let Some(root) = tree.root() else { return Ok(out); };
+        let Some(dvs) = tree.find_child_local(root, "dataValidations") else { return Ok(out); };
+        for dvid in tree.find_children_local(dvs, "dataValidation") {
+            let Some(el) = tree.element(dvid) else { continue; };
+            out.push(DataValidationInfo { dv_type: el.attr("type").map(str::to_string), sqref: el.attr("sqref").unwrap_or_default().to_string(),
+                operator: el.attr("operator").map(str::to_string), formula1: tree.find_child_local(dvid, "formula1").map(|id| tree.text_content(id)),
+                formula2: tree.find_child_local(dvid, "formula2").map(|id| tree.text_content(id)),
+                allow_blank: matches!(el.attr("allowBlank"), Some("1" | "true")),
+                show_error_message: el.attr("showErrorMessage").is_none_or(|v| v == "1" || v.eq_ignore_ascii_case("true")) });
+        }
+        Ok(out)
+    }
+
+    /// Resolve style details for a single cell (number format, font bold/italic/name/size/color, fill).
+    pub fn cell_style_info(&self, sheet_name: &str, a1: &str) -> Result<CellStyleInfo> {
+        let coord = CellRef::parse(a1)?;
+        let mut g = self.inner.lock().unwrap();
+        let info = g.read_cell(sheet_name, coord)?;
+        Ok(g.resolve_style_info(info.style_index))
+    }
+
+    /// Return all occupied cells on `sheet_name` sorted by `(row, col)` with resolved number format.
+    pub fn sheet_cells(&self, sheet_name: &str) -> Result<Vec<(CellRef, CellInfo, String)>> {
+        let mut g = self.inner.lock().unwrap();
+        let part = g.sheet_part(sheet_name)?.to_string();
+        g.ensure_sheet_index(&part)?;
+        let mut coords: Vec<CellRef> = g.sheet_indices[&part].cells.keys().copied().collect();
+        coords.sort_unstable();
+        let mut out = Vec::with_capacity(coords.len());
+        for coord in coords {
+            let info = g.read_cell(sheet_name, coord)?;
+            let nf = g.resolve_style_info(info.style_index).number_format;
+            out.push((coord, info, nf));
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DataValidationInfo {
+    pub dv_type: Option<String>, pub sqref: String, pub operator: Option<String>, pub formula1: Option<String>, pub formula2: Option<String>,
+    pub allow_blank: bool, pub show_error_message: bool
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CellStyleInfo {
+    pub has_style: bool, pub number_format: String, pub font_bold: bool, pub font_italic: bool, pub font_name: Option<String>, pub font_size: Option<f64>,
+    pub font_color: Option<String>, pub fill_pattern: Option<String>, pub fill_fg_color: Option<String>
+}
+
+impl Default for CellStyleInfo {
+    fn default() -> Self {
+        Self { has_style: false, number_format: "General".into(), font_bold: false, font_italic: false, font_name: None, font_size: None, font_color: None,
+            fill_pattern: None, fill_fg_color: None }
+    }
+}
+
+fn builtin_num_fmt(id: u32) -> &'static str {
+    match id {
+        0 => "General", 1 => "0", 2 => "0.00", 3 => "#,##0", 4 => "#,##0.00", 9 => "0%", 10 => "0.00%", 11 => "0.00E+00", 12 => "# ?/?", 13 => "# ??/??",
+        14 => "mm-dd-yy", 15 => "d-mmm-yy", 16 => "d-mmm", 17 => "mmm-yy", 18 => "h:mm AM/PM", 19 => "h:mm:ss AM/PM", 20 => "h:mm", 21 => "h:mm:ss",
+        22 => "m/d/yy h:mm", 37 => "#,##0 ;(#,##0)", 38 => "#,##0 ;[Red](#,##0)", 39 => "#,##0.00;(#,##0.00)", 40 => "#,##0.00;[Red](#,##0.00)", 45 => "mm:ss",
+        46 => "[h]:mm:ss", 47 => "mmss.0", 48 => "##0.0E+0", 49 => "@", _ => "General"
+    }
 }
 
 impl WorkbookInner {
@@ -824,6 +1149,56 @@ impl WorkbookInner {
             self.sheet_indices.insert(part.to_string(), idx);
         }
         Ok(())
+    }
+
+    fn resolve_style_info(&mut self, style_index: Option<u32>) -> CellStyleInfo {
+        let mut info = CellStyleInfo::default();
+        let Some(sidx) = style_index else { return info; };
+        info.has_style = sidx > 0;
+        let Some(styles_part) = self.styles_part.clone() else { return info; };
+        let Ok(tree) = self.package.xml(&styles_part) else { return info; };
+        let Some(root) = tree.root() else { return info; };
+        let Some(xfs) = tree.find_child_local(root, "cellXfs") else { return info; };
+        let xf_nodes = tree.find_children_local(xfs, "xf");
+        let Some(&xf_id) = xf_nodes.get(sidx as usize) else { return info; };
+        let Some(xf_el) = tree.element(xf_id) else { return info; };
+
+        if let Some(nf_id) = xf_el.attr("numFmtId").and_then(|s| s.parse::<u32>().ok()) {
+            let mut found = None;
+            if let Some(nfs) = tree.find_child_local(root, "numFmts") {
+                for nid in tree.find_children_local(nfs, "numFmt") {
+                    if let Some(ne) = tree.element(nid) {
+                        if ne.attr("numFmtId").and_then(|s| s.parse::<u32>().ok()) == Some(nf_id) { found = ne.attr("formatCode").map(str::to_string); break; }
+                    }
+                }
+            }
+            info.number_format = found.unwrap_or_else(|| builtin_num_fmt(nf_id).to_string());
+        }
+        if let Some(font_idx) = xf_el.attr("fontId").and_then(|s| s.parse::<usize>().ok()) {
+            if let Some(fonts) = tree.find_child_local(root, "fonts") {
+                if let Some(&fid) = tree.find_children_local(fonts, "font").get(font_idx) {
+                    info.font_bold = tree.find_child_local(fid, "b")
+                        .is_some_and(|id| tree.element(id).and_then(|e| e.attr("val")).is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("false")));
+                    info.font_italic = tree.find_child_local(fid, "i")
+                        .is_some_and(|id| tree.element(id).and_then(|e| e.attr("val")).is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("false")));
+                    info.font_name = tree.find_child_local(fid, "name").and_then(|id| tree.element(id)).and_then(|e| e.attr("val")).map(str::to_string);
+                    info.font_size = tree.find_child_local(fid, "sz").and_then(|id| tree.element(id)).and_then(|e| e.attr("val")).and_then(|v| v.parse().ok());
+                    info.font_color = tree.find_child_local(fid, "color").and_then(|id| tree.element(id)).and_then(|e| e.attr("rgb")).map(str::to_string);
+                }
+            }
+        }
+        if let Some(fill_idx) = xf_el.attr("fillId").and_then(|s| s.parse::<usize>().ok()) {
+            if let Some(fills) = tree.find_child_local(root, "fills") {
+                if let Some(&fid) = tree.find_children_local(fills, "fill").get(fill_idx) {
+                    if let Some(pf) = tree.find_child_local(fid, "patternFill") {
+                        info.fill_pattern = tree.element(pf).and_then(|e| e.attr("patternType")).map(str::to_string);
+                        info.fill_fg_color =
+                            tree.find_child_local(pf, "fgColor").and_then(|id| tree.element(id)).and_then(|e| e.attr("rgb")).map(str::to_string);
+                    }
+                }
+            }
+        }
+        info
     }
 
     /// Before overwriting a shared-formula master cell (`<f t="shared" ref="..." si="k">`),

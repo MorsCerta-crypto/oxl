@@ -62,6 +62,14 @@ fn py_to_cell_value(obj: &Bound<'_, PyAny>) -> PyResult<CellValue> {
     Err(PyValueError::new_err(format!("unsupported cell value type: {}", obj.get_type().name()?)))
 }
 
+fn cell_data_type(info: &CellInfo) -> &'static str {
+    if info.formula.is_some() { return "f"; }
+    match info.value {
+        CellValue::Empty | CellValue::Number(_) => "n", CellValue::Text(_) => "s", CellValue::Bool(_) => "b", CellValue::Error(_) => "e",
+        CellValue::Date { .. } | CellValue::DateTime { .. } => "d"
+    }
+}
+
 fn cell_info_to_dict<'py>(py: Python<'py>, info: &CellInfo) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     d.set_item("ref", &info.cell_ref)?;
@@ -70,6 +78,7 @@ fn cell_info_to_dict<'py>(py: Python<'py>, info: &CellInfo) -> PyResult<Bound<'p
     match &info.cached { Some(c) => d.set_item("cached", cell_value_to_py(py, c)?)?, None => d.set_item("cached", py.None())? }
     d.set_item("stale", info.stale)?;
     d.set_item("style_index", info.style_index)?;
+    d.set_item("data_type", cell_data_type(info))?;
     Ok(d)
 }
 
@@ -170,8 +179,9 @@ impl PyWorkbook {
 
     fn set_cell_formula(&self, sheet: &str, a1: &str, formula: &str) -> PyResult<()> { self.inner.set_cell_formula(sheet, a1, formula).map_err(to_py_err) }
 
-    fn recalculate<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let report = self.inner.recalculate().map_err(to_py_err)?;
+    #[pyo3(signature = (fixed_now=None))]
+    fn recalculate<'py>(&self, py: Python<'py>, fixed_now: Option<f64>) -> PyResult<Bound<'py, PyDict>> {
+        let report = self.inner.recalculate_at(fixed_now).map_err(to_py_err)?;
         let d = PyDict::new(py);
         d.set_item("evaluated", report.evaluated)?;
         d.set_item("unsupported", calc_issues_to_py(py, &report.unsupported)?)?;
@@ -190,10 +200,125 @@ impl PyWorkbook {
         self.inner.precedents(sheet, a1, recursive).map_err(to_py_err)
     }
 
-    #[pyo3(signature = (sheet, a1, max_depth=8))]
-    fn trace<'py>(&self, py: Python<'py>, sheet: &str, a1: &str, max_depth: usize) -> PyResult<Bound<'py, PyDict>> {
-        let node = self.inner.trace(sheet, a1, max_depth).map_err(to_py_err)?;
+    #[pyo3(signature = (sheet, a1, max_depth=8, direction="precedents", max_nodes=None, max_links=None))]
+    fn trace<'py>(
+        &self, py: Python<'py>, sheet: &str, a1: &str, max_depth: usize, direction: &str, max_nodes: Option<usize>, max_links: Option<usize>
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let node = self.inner.trace_ex(sheet, a1, direction, max_depth, max_nodes, max_links).map_err(to_py_err)?;
         trace_to_py(py, &node)
+    }
+
+    fn sheet_protection(&self, sheet: &str) -> PyResult<bool> { self.inner.sheet_protection(sheet).map_err(to_py_err) }
+
+    #[pyo3(signature = (name, formula, local_sheet_id=None))]
+    fn set_defined_name(&self, name: &str, formula: &str, local_sheet_id: Option<usize>) -> PyResult<()> {
+        self.inner.set_defined_name(name, formula, local_sheet_id).map_err(to_py_err)
+    }
+
+    fn remove_defined_name(&self, name: &str) -> PyResult<bool> { self.inner.remove_defined_name(name).map_err(to_py_err) }
+
+    fn charts<'py>(&self, py: Python<'py>, sheet: &str) -> PyResult<Bound<'py, PyList>> {
+        let list = PyList::empty(py);
+        for c in self.inner.charts(sheet).map_err(to_py_err)? { list.append(chart_info_to_py(py, &c)?)?; }
+        Ok(list)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (sheet, anchor, title, categories_ref, categories, lower_ref, lower_values, span_ref, span_values, upper_values, colors, label_colors, min, max, major_unit, num_fmt="$0.00"))]
+    fn add_range_bar_chart(
+        &self, sheet: &str, anchor: &str, title: String, categories_ref: String, categories: Vec<String>, lower_ref: String, lower_values: Vec<f64>,
+        span_ref: String, span_values: Vec<f64>, upper_values: Vec<f64>, colors: Vec<String>, label_colors: Vec<String>, min: f64, max: f64, major_unit: f64,
+        num_fmt: &str) -> PyResult<String> {
+        let spec = oxl::BarChartSpec { title, bar_dir: "bar".into(), grouping: "stacked".into(), categories_ref, categories, lower_ref, lower_values, span_ref,
+            span_values, upper_values, colors, label_colors, min, max, major_unit, num_fmt: num_fmt.into() };
+        self.inner.add_range_bar_chart(sheet, anchor, &spec).map_err(to_py_err)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (sheet, anchor, title, series, min=None, max=None, major_unit=None, primary_cat_title="", secondary_cat_title=""))]
+    fn add_line_chart(
+        &self, sheet: &str, anchor: &str, title: String, series: &Bound<'_, PyList>, min: Option<f64>, max: Option<f64>, major_unit: Option<f64>,
+        primary_cat_title: &str, secondary_cat_title: &str) -> PyResult<String> {
+        let mut parsed = Vec::with_capacity(series.len());
+        for item in series.iter() {
+            let d = item.downcast::<PyDict>()?;
+            let stitle: String = d.get_item("title")?.map(|v| v.extract()).transpose()?.unwrap_or_default();
+            let values_ref: String = d.get_item("values_ref")?.ok_or_else(|| PyValueError::new_err("series missing values_ref"))?.extract()?;
+            let values: Vec<f64> = d.get_item("values")?.ok_or_else(|| PyValueError::new_err("series missing values"))?.extract()?;
+            let categories_ref: String = d.get_item("categories_ref")?.ok_or_else(|| PyValueError::new_err("series missing categories_ref"))?.extract()?;
+            let categories: Vec<String> = d.get_item("categories")?.ok_or_else(|| PyValueError::new_err("series missing categories"))?.extract()?;
+            let color: Option<String> = d.get_item("color")?.and_then(|v| if v.is_none() { None } else { v.extract().ok() });
+            let trendline_type: Option<String> = d.get_item("trendline_type")?.and_then(|v| if v.is_none() { None } else { v.extract().ok() });
+            let trendline_name: Option<String> = d.get_item("trendline_name")?.and_then(|v| if v.is_none() { None } else { v.extract().ok() });
+            parsed.push(oxl::LineSeriesSpec { title: stitle, values_ref, values, categories_ref, categories, color, trendline_type, trendline_name });
+        }
+        let spec = oxl::LineChartSpec { title, series: parsed, min, max, major_unit, primary_cat_title: primary_cat_title.into(),
+            secondary_cat_title: secondary_cat_title.into() };
+        self.inner.add_line_chart(sheet, anchor, &spec).map_err(to_py_err)
+    }
+
+    fn to_pdf_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let bytes = self.inner.to_pdf_bytes().map_err(to_py_err)?;
+        Ok(PyBytes::new(py, &bytes))
+    }
+
+    fn export_pdf(&self, path: &str) -> PyResult<()> { self.inner.export_pdf(path).map_err(to_py_err) }
+
+    fn has_vba(&self) -> bool { self.inner.has_vba() }
+    fn merged_cells(&self, sheet: &str) -> PyResult<Vec<String>> { self.inner.merged_cells(sheet).map_err(to_py_err) }
+    fn hidden_rows(&self, sheet: &str) -> PyResult<Vec<u32>> { self.inner.hidden_rows_list(sheet).map_err(to_py_err) }
+    fn hidden_columns(&self, sheet: &str) -> PyResult<Vec<u32>> { self.inner.hidden_columns(sheet).map_err(to_py_err) }
+    fn sheet_state(&self, sheet: &str) -> PyResult<String> { self.inner.sheet_state(sheet).map_err(to_py_err) }
+    fn print_area(&self, sheet: &str) -> PyResult<Option<String>> { self.inner.print_area(sheet).map_err(to_py_err) }
+
+    fn comments<'py>(&self, py: Python<'py>, sheet: &str) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        for (k, v) in self.inner.comments(sheet).map_err(to_py_err)? { d.set_item(k, v)?; }
+        Ok(d)
+    }
+
+    fn data_validations<'py>(&self, py: Python<'py>, sheet: &str) -> PyResult<Bound<'py, PyList>> {
+        let out = PyList::empty(py);
+        for dv in self.inner.data_validations(sheet).map_err(to_py_err)? {
+            let d = PyDict::new(py);
+            d.set_item("type", dv.dv_type)?;
+            d.set_item("sqref", dv.sqref)?;
+            d.set_item("operator", dv.operator)?;
+            d.set_item("formula1", dv.formula1)?;
+            d.set_item("formula2", dv.formula2)?;
+            d.set_item("allow_blank", dv.allow_blank)?;
+            d.set_item("show_error_message", dv.show_error_message)?;
+            out.append(d)?;
+        }
+        Ok(out)
+    }
+
+    fn cell_style_info<'py>(&self, py: Python<'py>, sheet: &str, a1: &str) -> PyResult<Bound<'py, PyDict>> {
+        let st = self.inner.cell_style_info(sheet, a1).map_err(to_py_err)?;
+        let d = PyDict::new(py);
+        d.set_item("has_style", st.has_style)?;
+        d.set_item("number_format", st.number_format)?;
+        d.set_item("font_bold", st.font_bold)?;
+        d.set_item("font_italic", st.font_italic)?;
+        d.set_item("font_name", st.font_name)?;
+        d.set_item("font_size", st.font_size)?;
+        d.set_item("font_color", st.font_color)?;
+        d.set_item("fill_pattern", st.fill_pattern)?;
+        d.set_item("fill_fg_color", st.fill_fg_color)?;
+        Ok(d)
+    }
+
+    fn sheet_cells<'py>(&self, py: Python<'py>, sheet: &str) -> PyResult<Bound<'py, PyList>> {
+        let out = PyList::empty(py);
+        for (coord, info, nf) in self.inner.sheet_cells(sheet).map_err(to_py_err)? {
+            let d = cell_info_to_dict(py, &info)?;
+            d.set_item("row", coord.row)?;
+            d.set_item("col", coord.col)?;
+            d.set_item("number_format", nf)?;
+            d.set_item("data_type", cell_data_type(&info))?;
+            out.append(d)?;
+        }
+        Ok(out)
     }
 
     fn audit<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
@@ -501,9 +626,91 @@ fn trace_to_py<'py>(py: Python<'py>, node: &oxl::TraceNode) -> PyResult<Bound<'p
     d.set_item("value", &node.value)?;
     d.set_item("formula", &node.formula)?;
     d.set_item("truncated", node.truncated)?;
+    d.set_item("unresolved_volatile", node.unresolved_volatile)?;
     let preds = PyList::empty(py);
     for p in &node.precedents { preds.append(trace_to_py(py, p)?)?; }
     d.set_item("precedents", preds)?;
+    Ok(d)
+}
+
+fn axis_info_to_py<'py>(py: Python<'py>, ax: &oxl::ChartAxisInfo) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("kind", &ax.kind)?;
+    d.set_item("id", &ax.id)?;
+    d.set_item("position", &ax.position)?;
+    d.set_item("cross_axis", &ax.cross_axis)?;
+    d.set_item("visible", ax.visible)?;
+    d.set_item("tick_labels", &ax.tick_labels)?;
+    d.set_item("title", &ax.title)?;
+    d.set_item("minimum", ax.min)?;
+    d.set_item("maximum", ax.max)?;
+    d.set_item("major_unit", ax.major_unit)?;
+    d.set_item("number_format", &ax.num_fmt)?;
+    d.set_item("orientation", &ax.orientation)?;
+    Ok(d)
+}
+
+fn chart_info_to_py<'py>(py: Python<'py>, c: &oxl::ChartInfo) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("title", &c.title)?;
+    d.set_item("type", &c.chart_type)?;
+    d.set_item("chart_types", &c.chart_types)?;
+    d.set_item("bar_direction", &c.bar_direction)?;
+    d.set_item("grouping", &c.grouping)?;
+    d.set_item("series_count", c.series_count)?;
+    d.set_item("series_refs", &c.series_refs)?;
+    d.set_item("y_axis_ids", &c.y_axis_ids)?;
+    match &c.value_axis { Some(a) => d.set_item("value_axis", axis_info_to_py(py, a)?)?, None => d.set_item("value_axis", py.None())? }
+    match &c.category_axis { Some(a) => d.set_item("category_axis", axis_info_to_py(py, a)?)?, None => d.set_item("category_axis", py.None())? }
+    let axes = PyList::empty(py);
+    for a in &c.axes { axes.append(axis_info_to_py(py, a)?)?; }
+    d.set_item("axes", axes)?;
+    let point_colors = PyList::empty(py);
+    let series_no_fill = PyList::empty(py);
+    let data_labels = PyList::empty(py);
+    let label_text_colors = PyList::empty(py);
+    let trendlines = PyList::empty(py);
+    let series_categories = PyList::empty(py);
+    for s in &c.series {
+        point_colors.append(&s.point_colors)?;
+        series_no_fill.append(s.no_fill)?;
+        let dls = PyList::empty(py);
+        let lcs = PyList::empty(py);
+        for dl in &s.data_labels {
+            let dd = PyDict::new(py);
+            dd.set_item("index", dl.index)?;
+            dd.set_item("format", &dl.format)?;
+            dd.set_item("position", &dl.position)?;
+            dd.set_item("source_linked", dl.source_linked)?;
+            dls.append(dd)?;
+            lcs.append(&dl.color)?;
+        }
+        data_labels.append(dls)?;
+        label_text_colors.append(lcs)?;
+        if let Some(ref tt) = s.trendline_type {
+            let td = PyDict::new(py);
+            td.set_item("series_index", s.index)?;
+            td.set_item("type", tt)?;
+            td.set_item("name", &s.trendline_name)?;
+            trendlines.append(td)?;
+        }
+        if s.cat_ref.is_some() || !s.categories.is_empty() {
+            let sc = PyDict::new(py);
+            sc.set_item("axis_id", &s.cat_axis_id)?;
+            sc.set_item("source", &s.cat_ref)?;
+            sc.set_item("labels", &s.categories)?;
+            series_categories.append(sc)?;
+        }
+    }
+    d.set_item("point_colors", point_colors)?;
+    d.set_item("series_no_fill", series_no_fill)?;
+    d.set_item("data_labels", data_labels)?;
+    d.set_item("label_text_colors", label_text_colors)?;
+    d.set_item("trendlines", trendlines)?;
+    d.set_item("series_categories", series_categories)?;
+    let raw = PyDict::new(py);
+    raw.set_item("chart_xml", &c.raw_xml)?;
+    d.set_item("raw", raw)?;
     Ok(d)
 }
 
@@ -593,11 +800,87 @@ fn compare<'py>(py: Python<'py>, before: &PyWorkbook, after: &PyWorkbook) -> PyR
     Ok(d)
 }
 
+#[pyfunction]
+fn get_column_letter(col: u32) -> PyResult<String> {
+    if col == 0 || col > oxl::CellRef::MAX_COL { return Err(PyValueError::new_err(format!("column index {col} out of bounds"))); }
+    Ok(oxl::CellRef::col_letters(col))
+}
+
+#[pyfunction]
+fn column_index_from_string(col: &str) -> PyResult<u32> { oxl::CellRef::parse_col(col).map_err(to_py_err) }
+
+#[pyfunction]
+fn coordinate_from_string(a1: &str) -> PyResult<(String, u32)> { oxl::coordinate_from_string(a1).map_err(to_py_err) }
+
+#[pyfunction]
+fn coordinate_to_tuple(a1: &str) -> PyResult<(u32, u32)> { oxl::coordinate_to_tuple(a1).map_err(to_py_err) }
+
+#[pyfunction]
+fn range_boundaries(ref_str: &str) -> PyResult<(u32, u32, u32, u32)> { oxl::range_boundaries(ref_str).map_err(to_py_err) }
+
+#[pyfunction]
+fn absolute_coordinate(ref_str: &str) -> PyResult<String> { oxl::absolute_coordinate(ref_str).map_err(to_py_err) }
+
+#[pyfunction]
+fn quote_sheetname(name: &str) -> String { oxl::quote_sheetname(name) }
+
+#[pyfunction]
+fn is_date_format(fmt: &str) -> bool { oxl::date::classify_format_code(fmt).is_some() }
+
+#[pyfunction]
+#[pyo3(signature = (serial, date_1904=false))]
+fn excel_serial_to_ymdhms(serial: f64, date_1904: bool) -> Option<(i32, u8, u8, u8, u8, u8)> { oxl::date::serial_to_ymdhms(serial, date_1904) }
+
+#[pyfunction]
+#[pyo3(signature = (year, month, day, hour=0, minute=0, second=0, date_1904=false))]
+fn ymdhms_to_excel_serial(year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8, date_1904: bool) -> f64 {
+    oxl::date::ymdhms_to_serial(year, month, day, hour, minute, second, date_1904)
+}
+
+#[pyfunction]
+fn parse_formula<'py>(py: Python<'py>, formula: &str) -> PyResult<Bound<'py, PyList>> {
+    let toks = oxl::parse_formula_tokens(formula).map_err(PyValueError::new_err)?;
+    let list = PyList::empty(py);
+    for t in toks {
+        let d = PyDict::new(py);
+        d.set_item("kind", t.kind)?;
+        d.set_item("value", t.value)?;
+        list.append(d)?;
+    }
+    Ok(list)
+}
+
+#[pyfunction]
+fn translate_formula(formula: &str, origin: &str, target: &str) -> PyResult<String> { oxl::translate_formula(formula, origin, target).map_err(to_py_err) }
+
+#[pyfunction]
+fn describe_chart_xml<'py>(py: Python<'py>, xml: &[u8]) -> PyResult<Bound<'py, PyDict>> {
+    let info = oxl::parse_chart_xml(xml).map_err(to_py_err)?;
+    chart_info_to_py(py, &info)
+}
+
+#[pyfunction]
+fn xml_parse_check(data: &[u8]) -> PyResult<()> { oxl::xml::XmlTree::parse(data).map(|_| ()).map_err(to_py_err) }
+
 #[pymodule]
 pub fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_class::<PyWorkbook>()?;
     m.add_function(wrap_pyfunction!(compare, m)?)?;
+    m.add_function(wrap_pyfunction!(get_column_letter, m)?)?;
+    m.add_function(wrap_pyfunction!(column_index_from_string, m)?)?;
+    m.add_function(wrap_pyfunction!(coordinate_from_string, m)?)?;
+    m.add_function(wrap_pyfunction!(coordinate_to_tuple, m)?)?;
+    m.add_function(wrap_pyfunction!(range_boundaries, m)?)?;
+    m.add_function(wrap_pyfunction!(absolute_coordinate, m)?)?;
+    m.add_function(wrap_pyfunction!(quote_sheetname, m)?)?;
+    m.add_function(wrap_pyfunction!(is_date_format, m)?)?;
+    m.add_function(wrap_pyfunction!(excel_serial_to_ymdhms, m)?)?;
+    m.add_function(wrap_pyfunction!(ymdhms_to_excel_serial, m)?)?;
+    m.add_function(wrap_pyfunction!(parse_formula, m)?)?;
+    m.add_function(wrap_pyfunction!(translate_formula, m)?)?;
+    m.add_function(wrap_pyfunction!(describe_chart_xml, m)?)?;
+    m.add_function(wrap_pyfunction!(xml_parse_check, m)?)?;
     m.add("OxlError", py.get_type::<PyOxlError>())?;
     m.add("NotFoundError", py.get_type::<PyNotFoundError>())?;
     m.add("DuplicateKeyError", py.get_type::<PyDuplicateKeyError>())?;

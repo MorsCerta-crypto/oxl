@@ -1,20 +1,23 @@
 pub mod audit;
 pub mod calc;
 mod calc_funcs;
+pub mod chart;
 pub mod coord;
 pub mod date;
 pub mod diff;
 pub mod error;
 pub mod package;
 pub mod query;
+pub mod render;
 pub mod schema;
 pub mod workbook;
 pub mod xml;
 
 pub use audit::{AuditCell, AuditReport, ExternalLinkIssue, FormulaInconsistency, StaleMismatch, SumCheckIssue, TraceNode, UnsupportedImpact};
-pub use calc::{CalcIssue, CalcReport};
-pub use coord::{CellRef, RangeRef};
+pub use calc::{CalcIssue, CalcReport, FormulaToken, parse_formula_tokens, translate_formula};
+pub use chart::{BarChartSpec, ChartAxisInfo, ChartDataLabelInfo, ChartInfo, ChartSeriesInfo, LineChartSpec, LineSeriesSpec, parse_chart_xml};
+pub use coord::{CellRef, RangeRef, absolute_coordinate, coordinate_from_string, coordinate_to_tuple, quote_sheetname, range_boundaries};
 pub use diff::{CellChange, CompareCellDiff, CompareReport, CompareTableDiff, DiffReport, TableChange, ValidationReport, compare};
 pub use error::{OxlError, Result};
 pub use query::{ColumnSlice, ColumnSliceRow, ColumnStats, DetectedTable, PreviewGrid, QueryAgg, QueryFilter, QueryOptions, QueryResult, QueryRow, SheetStats};
-pub use workbook::{CellInfo, CellValue, DefinedName, RangeCellInput, SheetMeta, TableMeta, TableRowData, Workbook};
+pub use workbook::{CellInfo, CellStyleInfo, CellValue, DataValidationInfo, DefinedName, RangeCellInput, SheetMeta, TableMeta, TableRowData, Workbook};
