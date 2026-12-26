@@ -244,19 +244,8 @@ pub struct BarChartSpec {
     pub title: String,
     pub bar_dir: String,  // "bar" or "col"
     pub grouping: String, // "stacked", "clustered"
-    pub categories_ref: String,
-    pub categories: Vec<String>,
-    pub lower_ref: String,
-    pub lower_values: Vec<f64>,
-    pub span_ref: String,
-    pub span_values: Vec<f64>,
-    pub upper_values: Vec<f64>,
-    pub colors: Vec<String>,
-    pub label_colors: Vec<String>,
-    pub min: f64,
-    pub max: f64,
-    pub major_unit: f64,
-    pub num_fmt: String,
+    pub categories_ref: String, pub categories: Vec<String>, pub lower_ref: String, pub lower_values: Vec<f64>, pub span_ref: String, pub span_values: Vec<f64>,
+    pub upper_values: Vec<f64>, pub colors: Vec<String>, pub label_colors: Vec<String>, pub min: f64, pub max: f64, pub major_unit: f64, pub num_fmt: String,
 }
 
 /// Build an OOXML `<c:chartSpace>` XML document for a stacked range bar chart.

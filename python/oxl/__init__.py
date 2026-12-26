@@ -4,6 +4,7 @@
 from ._native import DuplicateKeyError, NotFoundError, OxlError, UnsupportedError, __version__
 from .build import *
 from .views import *
+from . import skill
 
 __all__ = [
     "__version__", "Workbook", "Sheet", "Cell", "Range", "Table", "TableRow", "Tables",

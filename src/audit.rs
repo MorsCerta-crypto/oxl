@@ -168,7 +168,7 @@ fn cell_as_number(val: &CellValue, date_1904: bool) -> Option<f64> {
     }
 }
 
-fn values_match(cached: &CellValue, computed: &CellValue, date_1904: bool) -> (bool, Option<f64>) {
+pub(crate) fn values_match(cached: &CellValue, computed: &CellValue, date_1904: bool) -> (bool, Option<f64>) {
     if let (Some(a), Some(b)) = (cell_as_number(cached, date_1904), cell_as_number(computed, date_1904)) {
         let delta = b - a;
         let tol = 1e-9 * a.abs().max(b.abs()).max(1.0);

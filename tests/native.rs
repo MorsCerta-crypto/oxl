@@ -786,3 +786,35 @@ fn c3_streaming_stats_columns_query_detect_tables_and_preview() {
     assert_eq!(prev.rows.len(), 5);
     assert_eq!(prev.rows[0].len(), 2);
 }
+
+#[test]
+fn compare_hydrates_uncached_before_formulas_and_classifies_formula_recalc() {
+    let wb = Workbook::new().unwrap();
+    wb.set_cell_value("Sheet1", "A1", CellValue::Number(10.0)).unwrap();
+    wb.set_cell_value("Sheet1", "A2", CellValue::Number(5.0)).unwrap();
+    wb.set_cell_formula("Sheet1", "B1", "=A1*2").unwrap(); // uncached <v>
+    wb.set_cell_formula("Sheet1", "B2", "=A2*3").unwrap(); // uncached <v>
+    let before = Workbook::from_bytes(wb.to_bytes().unwrap()).unwrap();
+
+    // Pure recalc of uncached formulas produces zero diffs
+    wb.recalculate().unwrap();
+    let pure = oxl::compare(&before, &wb).unwrap();
+    assert!(pure.cells.is_empty(), "expected no diffs from cache hydration, got {:?}", pure.cells);
+
+    // Mutating A1 reports A1 (input) and B1 (formula_cascade with exact delta), never untouched B2
+    wb.set_cell_value("Sheet1", "A1", CellValue::Number(15.0)).unwrap();
+    wb.recalculate().unwrap();
+    let cmp = oxl::compare(&before, &wb).unwrap();
+    assert_eq!(cmp.cells.len(), 2);
+    let b1 = cmp.cells.iter().find(|c| c.cell_ref == "B1").unwrap();
+    assert_eq!(b1.role, "formula_cascade");
+    assert_close(b1.delta.unwrap(), 10.0, 1e-9);
+
+    // Non-empty stale cache in `before` is preserved as a `formula_recalc` diff (not mislabelled `input`)
+    let stale = Workbook::from_bytes(build_shared_formula_and_names_xlsx()).unwrap();
+    let fixed = Workbook::from_bytes(build_shared_formula_and_names_xlsx()).unwrap();
+    fixed.recalculate().unwrap();
+    let stale_cmp = oxl::compare(&stale, &fixed).unwrap();
+    assert!(!stale_cmp.cells.is_empty());
+    assert!(stale_cmp.cells.iter().all(|c| c.role == "formula_recalc"));
+}

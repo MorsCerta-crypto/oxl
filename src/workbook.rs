@@ -47,15 +47,8 @@ pub struct DefinedName { pub name: String, pub formula: String, pub local_sheet_
 
 #[derive(Debug, Clone)]
 pub struct TableMeta {
-    pub name: String,
-    pub display_name: String,
-    pub sheet_name: String,
-    pub sheet_part: String,
-    pub table_part: String,
-    pub range: RangeRef,
-    pub header_row_count: u32,
-    pub totals_row_count: u32,
-    pub columns: Vec<String>,
+    pub name: String, pub display_name: String, pub sheet_name: String, pub sheet_part: String, pub table_part: String, pub range: RangeRef,
+    pub header_row_count: u32, pub totals_row_count: u32, pub columns: Vec<String>,
     /// Optional `<calculatedColumnFormula>` per column (aligned with `columns`).
     pub column_formulas: Vec<Option<String>>,
 }
@@ -76,8 +69,7 @@ impl TableMeta {
 pub struct TableRowData { pub excel_row: u32, pub values: Vec<(String, CellValue)> }
 
 struct SharedStringsCache {
-    part_path: String,
-    entries: Vec<String>,
+    part_path: String, entries: Vec<String>,
     /// Maps plain-text strings (stored as `<si><t>...</t></si>`) to their shared-string index.
     plain_index: HashMap<String, usize>,
 }
@@ -86,11 +78,9 @@ struct SharedStringsCache {
 /// accurate used-range bounds, and shared-formula master resolution.
 #[derive(Debug, Default)]
 struct SheetIndex {
-    cells: HashMap<CellRef, NodeId>,
-    rows: BTreeMap<u32, NodeId>,
+    cells: HashMap<CellRef, NodeId>, rows: BTreeMap<u32, NodeId>,
     /// Shared-formula index `si -> (master_coord, master_formula)`.
-    shared_formulas: HashMap<String, (CellRef, String)>,
-    bounds: Option<RangeRef>,
+    shared_formulas: HashMap<String, (CellRef, String)>, bounds: Option<RangeRef>,
 }
 
 impl SheetIndex {
@@ -126,16 +116,8 @@ impl SheetIndex {
 }
 
 struct WorkbookInner {
-    package: Package,
-    workbook_part: String,
-    sheets: Vec<SheetMeta>,
-    defined_names: Vec<DefinedName>,
-    date_1904: bool,
-    styles_part: Option<String>,
-    style_dates: Option<StyleDateMap>,
-    sst: Option<SharedStringsCache>,
-    sheet_indices: HashMap<String, SheetIndex>,
-    change_log: ChangeLog,
+    package: Package, workbook_part: String, sheets: Vec<SheetMeta>, defined_names: Vec<DefinedName>, date_1904: bool, styles_part: Option<String>,
+    style_dates: Option<StyleDateMap>, sst: Option<SharedStringsCache>, sheet_indices: HashMap<String, SheetIndex>, change_log: ChangeLog,
     /// Formula cells freshly recalculated by `Workbook::recalculate()`.
     fresh_formulas: HashSet<(String, CellRef)>,
     /// Formula cells explicitly marked unsupported during recalculation.

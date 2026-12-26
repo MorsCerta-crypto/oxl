@@ -3,11 +3,9 @@ use std::collections::BTreeSet;
 /// Structured record of a single cell mutation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CellChange {
-    pub sheet: String,
-    pub cell_ref: String,
+    pub sheet: String, pub cell_ref: String,
     pub kind: String, // "value" | "formula"
-    pub old_value: Option<String>,
-    pub new_value: Option<String>,
+    pub old_value: Option<String>, pub new_value: Option<String>,
 }
 
 /// Structured record of a table structural mutation (e.g. append rows).
@@ -53,25 +51,18 @@ use std::collections::BTreeMap;
 /// Cell-level difference between two workbooks.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompareCellDiff {
-    pub sheet: String,
-    pub cell_ref: String,
+    pub sheet: String, pub cell_ref: String,
     pub kind: String, // "added" | "removed" | "value" | "formula" | "formula+value"
-    pub old_value: Option<String>,
-    pub new_value: Option<String>,
-    pub old_formula: Option<String>,
-    pub new_formula: Option<String>,
-    pub delta: Option<f64>,
-    pub role: String, // "input" | "formula_changed" | "formula_cascade"
+    pub old_value: Option<String>, pub new_value: Option<String>, pub old_formula: Option<String>, pub new_formula: Option<String>, pub delta: Option<f64>,
+    pub role: String, // "input" | "formula_changed" | "formula_cascade" | "formula_recalc"
 }
 
 /// Table-level difference between two workbooks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompareTableDiff {
-    pub table: String,
-    pub sheet: String,
+    pub table: String, pub sheet: String,
     pub kind: String, // "added" | "removed" | "resized"
-    pub old_ref: Option<String>,
-    pub new_ref: Option<String>,
+    pub old_ref: Option<String>, pub new_ref: Option<String>,
 }
 
 /// Complete semantic diff between two `.xlsx` workbooks.
@@ -90,6 +81,8 @@ pub fn compare(before: &Workbook, after: &Workbook) -> Result<CompareReport> {
     let added_sheets: Vec<String> = a_sheets.iter().filter(|s| !b_set.contains(s.as_str())).cloned().collect();
     let removed_sheets: Vec<String> = b_sheets.iter().filter(|s| !a_set.contains(s.as_str())).cloned().collect();
     let mut cells = Vec::new();
+    let mut before_eval: Option<crate::calc::EvalSnapshot> = None;
+    let date_1904 = before.is_date_1904();
 
     for sheet in &a_sheets {
         if b_set.contains(sheet.as_str()) {
@@ -98,17 +91,22 @@ pub fn compare(before: &Workbook, after: &Workbook) -> Result<CompareReport> {
             for coord in coords {
                 let old = before.get_cell_by_ref(sheet, coord)?;
                 let new = after.get_cell_by_ref(sheet, coord)?;
-                let old_val = old.value.as_display_string();
+                let eff_old = if old.formula.is_some() && old.value == CellValue::Empty && new.value != CellValue::Empty {
+                    if before_eval.is_none() { before_eval = Some(crate::calc::evaluate_all(before)?); }
+                    before_eval.as_ref().and_then(|s| s.values.get(&(sheet.clone(), coord))).and_then(|ev| ev.to_cell_value()).unwrap_or(CellValue::Empty)
+                } else { old.value.clone() };
+                let old_val = eff_old.as_display_string();
                 let new_val = new.value.as_display_string();
-                if old.formula == new.formula && old_val == new_val { continue; }
+                let same_val = old_val == new_val || (old.formula.is_some() && crate::audit::values_match(&eff_old, &new.value, date_1904).0);
+                if old.formula == new.formula && same_val { continue; }
                 let old_empty = old.value == CellValue::Empty && old.formula.is_none();
                 let new_empty = new.value == CellValue::Empty && new.formula.is_none();
                 let kind = if old_empty { "added" }
                 else if new_empty { "removed" }
-                else if old.formula != new.formula && old_val != new_val { "formula+value" }
+                else if old.formula != new.formula && !same_val { "formula+value" }
                 else if old.formula != new.formula { "formula" }
                 else { "value" };
-                let delta = match (&old.value, &new.value) { (CellValue::Number(a), CellValue::Number(b)) => Some(b - a), _ => None };
+                let delta = match (&eff_old, &new.value) { (CellValue::Number(a), CellValue::Number(b)) => Some(b - a), _ => None };
                 cells.push(CompareCellDiff { sheet: sheet.clone(), cell_ref: coord.to_a1(), kind: kind.into(), old_value: old_val, new_value: new_val,
                     old_formula: old.formula, new_formula: new.formula, delta, role: "input".into() });
             }
@@ -151,7 +149,7 @@ pub fn compare(before: &Workbook, after: &Workbook) -> Result<CompareReport> {
         else if c.new_formula.is_some() {
             let is_cascade = CellRef::parse(&c.cell_ref).ok().and_then(|cr| graph.forward.get(&(c.sheet.clone(), cr)))
                 .is_some_and(|preds| preds.iter().any(|p| changed_set.contains(p)));
-            c.role = if is_cascade { "formula_cascade".into() } else { "input".into() };
+            c.role = if is_cascade { "formula_cascade".into() } else { "formula_recalc".into() };
         }
     }
 

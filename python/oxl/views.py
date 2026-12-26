@@ -167,6 +167,18 @@ class Sheet:
         return self._native.sheet_dimension(self.name)
 
     @property
+    def max_row(self) -> int:
+        "1-based last used row index, or 0 if empty."
+        dim = self.dimension
+        return range_boundaries(dim)[3] if dim else 0
+
+    @property
+    def max_col(self) -> int:
+        "1-based last used column index, or 0 if empty."
+        dim = self.dimension
+        return range_boundaries(dim)[2] if dim else 0
+
+    @property
     def used_range(self) -> Range | None:
         "Live `Range` covering all occupied cells on the sheet, or None if empty."
         dim = self.dimension
@@ -223,9 +235,14 @@ class Sheet:
         "Data validation rules defined on this worksheet."
         return self._native.data_validations(self.name)
 
-    def cells(self) -> list[dict]:
-        "All occupied (sparse) cells sorted by `(row, col)` with value, formula, cached, stale, style_index, number_format, data_type."
-        return self._native.sheet_cells(self.name)
+    def cells(self, *, non_empty: bool = False) -> list[dict]:
+        "Occupied (sparse) cells sorted by `(row, col)` with value, formula, cached, stale, style_index, number_format, data_type."
+        rows = self._native.sheet_cells(self.name)
+        return [c for c in rows if c["value"] is not None or c["formula"] is not None] if non_empty else rows
+
+    def preview(self, ref: str | None = None, *, max_rows: int = 30, max_cols: int = 15) -> dict[str, Any]:
+        "Bounded cell grid for `ref` (or used range) streamed directly from Rust."
+        return self._native.preview_grid(self.name, ref, max_rows, max_cols)
 
     @property
     def charts(self) -> list[dict]:
@@ -266,7 +283,7 @@ class Sheet:
         "Detect contiguous data tables and repeated header rows via streaming XML."
         return self._native.detect_tables(self.name)
 
-    def to_markdown(self, ref: str | None = None, *, max_rows: int = 30, max_cols: int = 15, formulas: bool = False) -> str:
+    def to_markdown(self, ref: str | None = None, *, max_rows: int = 30, max_cols: int = 15, formulas: bool = False, skip_empty: bool = False) -> str:
         "Render `ref` (or the sheet's used range, bounded in Rust before reading) as a compact Markdown table."
         preview = self._native.preview_grid(self.name, ref, max_rows, max_cols)
         grid, target = preview["rows"], preview["target_ref"]
@@ -278,6 +295,7 @@ class Sheet:
         col_letters = ["".join(ch for ch in c["ref"] if ch.isalpha()) for c in grid[0]]
         lines = ["| Row | " + " | ".join(col_letters) + " |", "|---:|" + "|".join(["---"] * len(col_letters)) + "|"]
         for row in grid:
+            if skip_empty and not any(c["value"] is not None or c["formula"] is not None for c in row): continue
             rnum = "".join(ch for ch in row[0]["ref"] if ch.isdigit())
             lines.append(f"| {rnum} | " + " | ".join(_fmt(c) for c in row) + " |")
         if preview["truncated"]:

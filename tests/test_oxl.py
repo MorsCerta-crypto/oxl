@@ -452,3 +452,33 @@ def test_paket_c_formulas_audit_and_large_streaming():
     assert tables and tables[0]["ref"] == "A1:C5"
     md = clean["Sheet1"].to_markdown(max_rows=3, max_cols=2)
     assert "truncated preview: showing 3/7 rows, 2/5 cols" in md
+
+
+def test_sheet_ergonomics_and_uncached_compare():
+    import oxl
+    assert oxl.skill.__doc__ and "{evaluated, unsupported, errors, cycles}" in oxl.skill.__doc__
+
+    wb = Workbook.new()
+    sh = wb["Sheet1"]
+    assert sh.max_row == 0 and sh.max_col == 0
+    sh["A1"] = 10
+    sh["B1"] = "=A1*2"
+    sh["A4"] = 5
+    sh["B4"] = "=A4*3"
+    before = wb.to_bytes()
+
+    assert sh.max_row == 4 and sh.max_col == 2
+    assert len(sh.cells(non_empty=True)) == 4
+    prev = sh.preview(max_rows=2, max_cols=2)
+    assert prev["truncated"] and prev["total_rows"] == 4 and prev["total_cols"] == 2
+    md_skip = sh.to_markdown(skip_empty=True)
+    assert "| 1 |" in md_skip and "| 4 |" in md_skip and "| 2 |" not in md_skip
+
+    wb.recalculate()
+    assert oxl.compare(before, wb)["cells"] == []
+    sh["A1"] = 12
+    wb.recalculate()
+    diff = oxl.compare(before, wb)
+    by_ref = {c["ref"]: c for c in diff["cells"]}
+    assert set(by_ref) == {"A1", "B1"}
+    assert by_ref["B1"]["role"] == "formula_cascade" and by_ref["B1"]["delta"] == 4
