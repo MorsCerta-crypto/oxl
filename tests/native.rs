@@ -818,3 +818,38 @@ fn compare_hydrates_uncached_before_formulas_and_classifies_formula_recalc() {
     assert!(!stale_cmp.cells.is_empty());
     assert!(stale_cmp.cells.iter().all(|c| c.role == "formula_recalc"));
 }
+
+#[test]
+fn audit_row_inconsistencies_cycles_and_blank_divisors() {
+    let wb = Workbook::new().unwrap();
+    // Row-wise horizontal projection with leading label (A2) and trailing SUM (F2): D2 is overwritten
+    wb.set_cell_value("Sheet1", "A1", CellValue::Text("Metric".into())).unwrap();
+    for (col, v) in [("B1", 100.0), ("C1", 110.0), ("D1", 120.0), ("E1", 130.0)] { wb.set_cell_value("Sheet1", col, CellValue::Number(v)).unwrap(); }
+    wb.set_cell_value("Sheet1", "A2", CellValue::Text("Projected".into())).unwrap();
+    wb.set_cell_formula("Sheet1", "B2", "=B1*1.1").unwrap();
+    wb.set_cell_formula("Sheet1", "C2", "=C1*1.1").unwrap();
+    wb.set_cell_value("Sheet1", "D2", CellValue::Number(999.0)).unwrap();
+    wb.set_cell_formula("Sheet1", "E2", "=E1*1.1").unwrap();
+    wb.set_cell_formula("Sheet1", "F2", "=SUM(B2:E2)").unwrap();
+
+    // Circular reference between H1 and H2
+    wb.set_cell_formula("Sheet1", "H1", "=H2+1").unwrap();
+    wb.set_cell_formula("Sheet1", "H2", "=H1+1").unwrap();
+
+    // Blank divisor: unguarded (J1), IFERROR-masked (J2), IF-guarded (J3, should NOT flag), explicit zero (J4, should NOT flag)
+    wb.set_cell_value("Sheet1", "I1", CellValue::Number(100.0)).unwrap();
+    wb.set_cell_value("Sheet1", "I4", CellValue::Number(0.0)).unwrap();
+    wb.set_cell_formula("Sheet1", "J1", "=I1/K1").unwrap();
+    wb.set_cell_formula("Sheet1", "J2", "=IFERROR(I1/K2, 0)").unwrap();
+    wb.set_cell_formula("Sheet1", "J3", "=IF(K3=0, 0, I1/K3)").unwrap();
+    wb.set_cell_formula("Sheet1", "J4", "=I1/I4").unwrap();
+
+    let audit = wb.audit().unwrap();
+    assert!(audit.formula_inconsistencies.iter().any(|f| f.cell_ref == "D2" && f.expected_formula == "D1*1.1" && f.region == "B2:E2"));
+    assert!(audit.cycles.iter().any(|c| c.cell_ref == "H1"));
+    assert!(audit.cycles.iter().any(|c| c.cell_ref == "H2"));
+    assert!(audit.blank_divisors.iter().any(|b| b.cell_ref == "J1" && b.detail.contains("K1")));
+    assert!(audit.blank_divisors.iter().any(|b| b.cell_ref == "J2" && b.detail.contains("K2")));
+    assert!(!audit.blank_divisors.iter().any(|b| b.cell_ref == "J3" || b.cell_ref == "J4"));
+    assert!(audit.summary.contains("cycles") && audit.summary.contains("blank_divisors"));
+}

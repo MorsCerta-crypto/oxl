@@ -1,6 +1,6 @@
 //! Formula dependency graph, cross-sheet tracing, and non-destructive workbook auditing.
 
-use crate::calc::{self, EvalValue, Expr, collect_expr_deps, parse_formula};
+use crate::calc::{self, BinOp, EvalSnapshot, EvalValue, Expr, collect_expr_deps, parse_formula};
 use crate::coord::CellRef;
 use crate::date;
 use crate::error::Result;
@@ -39,7 +39,7 @@ pub struct SumCheckIssue { pub sheet: String, pub cell_ref: String, pub formula:
 pub struct AuditReport {
     pub stale_mismatches: Vec<StaleMismatch>, pub missing_caches: Vec<AuditCell>, pub error_values: Vec<AuditCell>, pub external_links: Vec<ExternalLinkIssue>,
     pub unresolved_refs: Vec<AuditCell>, pub unsupported_impacts: Vec<UnsupportedImpact>, pub formula_inconsistencies: Vec<FormulaInconsistency>,
-    pub sum_checks: Vec<SumCheckIssue>, pub summary: String
+    pub sum_checks: Vec<SumCheckIssue>, pub cycles: Vec<AuditCell>, pub blank_divisors: Vec<AuditCell>, pub summary: String
 }
 
 type CellKey = (String, CellRef);
@@ -177,55 +177,143 @@ pub(crate) fn values_match(cached: &CellValue, computed: &CellValue, date_1904: 
     (cached == computed, None)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn scan_inconsistency_run(
+    wb: &Workbook, graph: &FormulaGraph, sheet: &str, is_row: bool, fixed: u32, mut run: &[u32], seen: &mut HashSet<CellKey>,
+    out: &mut Vec<FormulaInconsistency>) -> Result<()> {
+    let cell_at = |v: u32| if is_row { CellRef { row: fixed, col: v } } else { CellRef { row: v, col: fixed } };
+    while let Some(&first) = run.first() {
+        let c = cell_at(first);
+        if graph.formulas.contains_key(&(sheet.to_string(), c)) { break; }
+        if matches!(wb.get_cell_by_ref(sheet, c)?.value, CellValue::Text(_)) { run = &run[1..]; } else { break; }
+    }
+    while let Some(&last) = run.last() {
+        let c = cell_at(last);
+        if graph.formulas.get(&(sheet.to_string(), c)).is_some_and(|s| is_sum_like_formula(s)) { run = &run[..run.len() - 1]; } else { break; }
+    }
+    if run.len() < 3 { return Ok(()); }
+    let v0 = run[0];
+    let shift = |txt: &str, d: i64| if is_row { shift_a1_formula(txt, 0, d) } else { shift_a1_formula(txt, d, 0) };
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut run_formulas: Vec<(u32, Option<String>, Option<String>)> = Vec::with_capacity(run.len());
+    for &v in run {
+        let f = graph.formulas.get(&(sheet.to_string(), cell_at(v))).cloned();
+        let norm = f.as_deref().map(|txt| shift(txt, v0 as i64 - v as i64));
+        if let Some(ref nf) = norm { *counts.entry(nf.clone()).or_insert(0) += 1; }
+        run_formulas.push((v, f, norm));
+    }
+    if let Some((dominant, &dom_count)) = counts.iter().max_by_key(|(_, c)| **c) {
+        if dom_count >= 2 && dom_count * 2 >= run.len() && dom_count < run.len() {
+            let last = *run.last().unwrap();
+            let region = if is_row { format!("{}{}:{}{}", CellRef::col_letters(v0), fixed, CellRef::col_letters(last), fixed) }
+            else { format!("{}{}:{}{}", CellRef::col_letters(fixed), v0, CellRef::col_letters(fixed), last) };
+            for (v, f, norm) in run_formulas {
+                if norm.as_deref() == Some(dominant.as_str()) { continue; }
+                let coord = cell_at(v);
+                if !seen.insert((sheet.to_string(), coord)) { continue; }
+                let expected = shift(dominant, v as i64 - v0 as i64);
+                out.push(FormulaInconsistency { sheet: sheet.to_string(), cell_ref: coord.to_a1(), formula: f, expected_formula: expected,
+                    region: region.clone() });
+            }
+        }
+    }
+    Ok(())
+}
+
 fn detect_formula_inconsistencies(wb: &Workbook, graph: &FormulaGraph) -> Result<Vec<FormulaInconsistency>> {
     let mut out = Vec::new();
+    let mut seen: HashSet<CellKey> = HashSet::new();
     for sheet in wb.sheet_names() {
         let mut by_col: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-        for c in wb.occupied_cells(&sheet)? { by_col.entry(c.col).or_default().push(c.row); }
-        for (col, mut rows) in by_col {
-            rows.sort_unstable();
-            let mut i = 0;
-            while i < rows.len() {
-                let start = i;
-                while i + 1 < rows.len() && rows[i + 1] == rows[i] + 1 { i += 1; }
-                let run = &rows[start..=i];
-                if run.len() >= 3 {
-                    // Normalize every formula cell back to the run's first row via `shift_a1_formula`.
-                    let r0 = run[0];
-                    let mut counts: HashMap<String, usize> = HashMap::new();
-                    let mut run_formulas: Vec<(u32, Option<String>, Option<String>)> = Vec::with_capacity(run.len());
-                    for &r in run {
-                        let f = graph.formulas.get(&(sheet.clone(), CellRef { row: r, col })).cloned();
-                        let norm = f.as_deref().map(|txt| shift_a1_formula(txt, r0 as i64 - r as i64, 0));
-                        if let Some(ref nf) = norm { *counts.entry(nf.clone()).or_insert(0) += 1; }
-                        run_formulas.push((r, f, norm));
-                    }
-                    if let Some((dominant, &dom_count)) = counts.iter().max_by_key(|(_, c)| **c) {
-                        if dom_count >= 2 && dom_count * 2 >= run.len() && dom_count < run.len() {
-                            let region = format!("{}{}:{}{}", CellRef::col_letters(col), run[0], CellRef::col_letters(col), run[run.len() - 1]);
-                            for (r, f, norm) in run_formulas {
-                                if norm.as_deref() == Some(dominant.as_str()) { continue; }
-                                // Skip header row (text at start of run) or total row at end (`SUM`/`SUBTOTAL`).
-                                if r == run[0] && f.is_none() {
-                                    let info = wb.get_cell_by_ref(&sheet, CellRef { row: r, col })?;
-                                    if matches!(info.value, CellValue::Text(_)) { continue; }
-                                }
-                                if r == *run.last().unwrap() && f.as_deref().is_some_and(|s| {
-                                    let u = s.to_ascii_uppercase();
-                                    u.contains("SUM(") || u.contains("SUBTOTAL(")
-                                }) { continue; }
-                                let expected = shift_a1_formula(dominant, r as i64 - r0 as i64, 0);
-                                out.push(FormulaInconsistency { sheet: sheet.clone(), cell_ref: CellRef { row: r, col }.to_a1(), formula: f,
-                                    expected_formula: expected, region: region.clone() });
-                            }
-                        }
-                    }
+        let mut by_row: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+        for c in wb.occupied_cells(&sheet)? {
+            by_col.entry(c.col).or_default().push(c.row);
+            by_row.entry(c.row).or_default().push(c.col);
+        }
+        for (is_row, grouped) in [(false, by_col), (true, by_row)] {
+            for (fixed, mut axis) in grouped {
+                axis.sort_unstable();
+                let mut i = 0;
+                while i < axis.len() {
+                    let start = i;
+                    while i + 1 < axis.len() && axis[i + 1] == axis[i] + 1 { i += 1; }
+                    scan_inconsistency_run(wb, graph, &sheet, is_row, fixed, &axis[start..=i], &mut seen, &mut out)?;
+                    i += 1;
                 }
-                i += 1;
             }
         }
     }
     Ok(out)
+}
+
+fn collect_expr_cells(expr: &Expr, current_sheet: &str, out: &mut Vec<CellKey>) {
+    match expr {
+        Expr::Cell { sheet, coord } => out.push((sheet.as_deref().unwrap_or(current_sheet).to_string(), *coord)),
+        Expr::Unary { expr, .. } => collect_expr_cells(expr, current_sheet, out),
+        Expr::Binary { left, right, .. } => {
+            collect_expr_cells(left, current_sheet, out);
+            collect_expr_cells(right, current_sheet, out);
+        }
+        Expr::Call { args, .. } => { for a in args { collect_expr_cells(a, current_sheet, out); } }
+        _ => {}
+    }
+}
+
+fn divisor_cell(wb: &Workbook, expr: &Expr, current_sheet: &str) -> Option<CellKey> {
+    match expr {
+        Expr::Unary { expr, .. } => divisor_cell(wb, expr, current_sheet),
+        Expr::Cell { sheet, coord } => Some((sheet.as_deref().unwrap_or(current_sheet).to_string(), *coord)),
+        Expr::Name(name) => {
+            wb.resolve_defined_name(name, current_sheet).and_then(|f| parse_formula(&f).ok()).and_then(|ast| divisor_cell(wb, &ast, current_sheet))
+        }
+        _ => None,
+    }
+}
+
+fn is_blank_cell(wb: &Workbook, snap: &EvalSnapshot, sheet: &str, coord: CellRef) -> bool {
+    if let Some(val) = snap.values.get(&(sheet.to_string(), coord)) { return matches!(val, EvalValue::Empty); }
+    wb.get_cell_by_ref(sheet, coord).is_ok_and(|info| info.formula.is_none() && matches!(info.value, CellValue::Empty))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_blank_div_expr(
+    wb: &Workbook, snap: &EvalSnapshot, expr: &Expr, sheet: &str, coord: CellRef, formula: &str, guarded: &[CellKey], seen: &mut HashSet<(CellKey, CellKey)>,
+    out: &mut Vec<AuditCell>) {
+    match expr {
+        Expr::Binary { op: BinOp::Div, left, right } => {
+            if let Some(div_key) = divisor_cell(wb, right, sheet) {
+                if !guarded.contains(&div_key) && is_blank_cell(wb, snap, &div_key.0, div_key.1) && seen.insert(((sheet.to_string(), coord), div_key.clone())) {
+                    let target = if div_key.0 == sheet { div_key.1.to_a1() } else { format!("{}!{}", div_key.0, div_key.1.to_a1()) };
+                    out.push(AuditCell { sheet: sheet.into(), cell_ref: coord.to_a1(), formula: Some(formula.into()),
+                        detail: format!("divides by blank cell {target}") });
+                }
+            }
+            check_blank_div_expr(wb, snap, left, sheet, coord, formula, guarded, seen, out);
+            check_blank_div_expr(wb, snap, right, sheet, coord, formula, guarded, seen, out);
+        }
+        Expr::Binary { left, right, .. } => {
+            check_blank_div_expr(wb, snap, left, sheet, coord, formula, guarded, seen, out);
+            check_blank_div_expr(wb, snap, right, sheet, coord, formula, guarded, seen, out);
+        }
+        Expr::Unary { expr, .. } => check_blank_div_expr(wb, snap, expr, sheet, coord, formula, guarded, seen, out),
+        Expr::Call { name, args } if name == "IF" && args.len() >= 2 => {
+            check_blank_div_expr(wb, snap, &args[0], sheet, coord, formula, guarded, seen, out);
+            let mut branch_guarded = guarded.to_vec();
+            collect_expr_cells(&args[0], sheet, &mut branch_guarded);
+            for a in &args[1..] { check_blank_div_expr(wb, snap, a, sheet, coord, formula, &branch_guarded, seen, out); }
+        }
+        Expr::Call { args, .. } => { for a in args { check_blank_div_expr(wb, snap, a, sheet, coord, formula, guarded, seen, out); } }
+        _ => {}
+    }
+}
+
+fn collect_blank_divisors(wb: &Workbook, graph: &FormulaGraph, snap: &EvalSnapshot) -> Vec<AuditCell> {
+    let mut out = Vec::new();
+    let mut seen: HashSet<(CellKey, CellKey)> = HashSet::new();
+    for (key, formula) in &graph.formulas {
+        if let Some(ast) = graph.asts.get(key) { check_blank_div_expr(wb, snap, ast, &key.0, key.1, formula, &[], &mut seen, &mut out); }
+    }
+    out
 }
 
 fn collect_sum_checks(wb: &Workbook, graph: &FormulaGraph) -> Result<Vec<SumCheckIssue>> {
@@ -427,14 +515,21 @@ impl Workbook {
                 affected_dependents: affected });
         }
 
+        for (sheet, coord) in &snap.cycles {
+            let formula = graph.formulas.get(&(sheet.clone(), *coord)).cloned();
+            report.cycles.push(AuditCell { sheet: sheet.clone(), cell_ref: coord.to_a1(), formula, detail: "circular formula reference detected".into() });
+        }
+
         report.formula_inconsistencies = detect_formula_inconsistencies(self, &graph)?;
         report.sum_checks = collect_sum_checks(self, &graph)?;
+        report.blank_divisors = collect_blank_divisors(self, &graph, &snap);
 
         let mut parts = Vec::new();
         for (label, n) in [
             ("stale", report.stale_mismatches.len()), ("missing_cache", report.missing_caches.len()), ("errors", report.error_values.len()),
             ("external_links", report.external_links.len()), ("unresolved", report.unresolved_refs.len()), ("unsupported", report.unsupported_impacts.len()),
-            ("inconsistencies", report.formula_inconsistencies.len()), ("sum_checks", report.sum_checks.len()),
+            ("inconsistencies", report.formula_inconsistencies.len()), ("sum_checks", report.sum_checks.len()), ("cycles", report.cycles.len()),
+            ("blank_divisors", report.blank_divisors.len()),
         ] { if n > 0 { parts.push(format!("{n} {label}")); } }
         report.summary = if parts.is_empty() { "No audit issues".into() } else { parts.join(", ") };
         Ok(report)

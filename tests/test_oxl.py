@@ -482,3 +482,19 @@ def test_sheet_ergonomics_and_uncached_compare():
     by_ref = {c["ref"]: c for c in diff["cells"]}
     assert set(by_ref) == {"A1", "B1"}
     assert by_ref["B1"]["role"] == "formula_cascade" and by_ref["B1"]["delta"] == 4
+
+
+def test_audit_row_inconsistency_cycles_and_blank_divisors():
+    wb = Workbook.new()
+    sh = wb["Sheet1"]
+    sh["A1:E1"] = [["Metric", 100, 110, 120, 130]]
+    sh["A2:F2"] = [["Projected", "=B1*1.1", "=C1*1.1", 999, "=E1*1.1", "=SUM(B2:E2)"]]
+    sh["H1"], sh["H2"] = "=H2+1", "=H1+1"
+    sh["I1"], sh["I4"] = 100, 0
+    sh["J1"], sh["J2"], sh["J3"], sh["J4"] = "=I1/K1", "=IFERROR(I1/K2, 0)", "=IF(K3=0, 0, I1/K3)", "=I1/I4"
+
+    audit = wb.audit()
+    assert any(f["ref"] == "D2" and f["expected_formula"] == "D1*1.1" and f["region"] == "B2:E2" for f in audit["formula_inconsistencies"])
+    assert {c["ref"] for c in audit["cycles"]} == {"H1", "H2"}
+    assert {b["ref"] for b in audit["blank_divisors"]} == {"J1", "J2"}
+    assert "cycles" in audit["summary"] and "blank_divisors" in audit["summary"]

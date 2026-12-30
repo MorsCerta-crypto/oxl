@@ -380,6 +380,8 @@ impl PyWorkbook {
             sums.append(sd)?;
         }
         d.set_item("sum_checks", sums)?;
+        d.set_item("cycles", audit_cells_to_py(py, &rep.cycles)?)?;
+        d.set_item("blank_divisors", audit_cells_to_py(py, &rep.blank_divisors)?)?;
         d.set_item("summary", rep.summary)?;
         Ok(d)
     }

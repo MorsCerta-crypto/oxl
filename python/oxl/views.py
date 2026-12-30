@@ -472,7 +472,7 @@ class Workbook:
         self._native.export_pdf(str(path))
 
     def audit(self) -> dict[str, Any]:
-        "Non-destructively audit cached vs. recomputed formulas, errors, external links, inconsistencies, and sum checks."
+        "Non-destructively audit cached vs. recomputed formulas, errors, cycles, blank divisors, external links, inconsistencies, and sum checks."
         return self._native.audit()
 
     def add_sheet(self, name: str) -> Sheet:
